@@ -51,6 +51,8 @@ export interface GuestLocalStatus {
   zerotierIp: string;
   sshAuthorized: boolean;
   authorizedAdminNodeId: string;
+  clientPublicKey: string;
+  workspaceDir: string;
 }
 
 export interface GuestConnectResult {
@@ -71,7 +73,41 @@ export interface GuestConnectResult {
     targetAdminNodeId: string;
     connected: boolean;
     sshAuthorized: boolean;
+    clientPublicKey: string;
   };
+}
+
+export interface WorkspaceSyncStats {
+  uploaded: number;
+  downloaded: number;
+  deleted: number;
+  conflicts: number;
+  fileCount: number;
+  lastError: string;
+}
+
+export interface ClientTunnelStatus {
+  connected: boolean;
+  connecting: boolean;
+  hostAdminNodeId: string;
+  hostAdminName: string;
+  connectedIp: string;
+  localPort: number;
+  sandboxPort: number;
+  agentUrl: string;
+  workspaceDir: string;
+  remoteWorkspaceDir: string;
+  error: string;
+  lastSyncAt: number;
+  syncing: boolean;
+  syncStats: WorkspaceSyncStats;
+}
+
+export interface TunnelConnectInput {
+  hostNode: AdminNodeInfo;
+  sandboxPort: number;
+  sandboxToken: string;
+  sandboxWorkspaceDir?: string;
 }
 
 export interface DesktopBridge {
@@ -98,6 +134,12 @@ export interface DesktopBridge {
   disconnectGuestHost: (
     hostPublicKey?: string,
   ) => Promise<{ ok: boolean; removedCount: number; deviceId: string }>;
+  connectTunnel: (input: TunnelConnectInput) => Promise<ClientTunnelStatus>;
+  disconnectTunnel: () => Promise<ClientTunnelStatus>;
+  getTunnelStatus: () => Promise<ClientTunnelStatus>;
+  syncWorkspaceNow: () => Promise<ClientTunnelStatus>;
+  openWorkspaceDir: () => Promise<string>;
+  openAgentPopup: (agentUrl: string) => Promise<boolean>;
 }
 
 declare global {

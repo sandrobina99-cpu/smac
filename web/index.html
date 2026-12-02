@@ -43,6 +43,39 @@
 
 <div class="progress" id="progress" hidden><span></span></div>
 
+<section class="admin-auth-gate" id="adminAuthGate" hidden aria-label="管理员登录">
+  <div class="auth-gate-card">
+    <div class="auth-gate-brand">
+      <div class="logo"><svg><use href="#i-shield"/></svg></div>
+      <div>
+        <div class="auth-gate-eyebrow">SMAC ADMIN · SUPREME ACCESS CONTROL</div>
+        <h1>smac 管理端登录</h1>
+        <p>采用唯一管理员账号登录制度。登录后自动加入管理员设备互联、接管账号与 API 分发，并为接入客机启动独立目录隔离沙箱。</p>
+      </div>
+    </div>
+    <div class="auth-gate-status-row">
+      <span>网关连接状态</span>
+      <span class="badge" id="gateHealthBadge" data-state="off">检测中</span>
+    </div>
+    <form class="hub-login-form" id="gateLoginForm">
+      <label class="field">
+        <span>网关服务器地址</span>
+        <input class="input" id="gateGatewayUrl" type="text" value="https://hub.sandrobina.me" placeholder="https://hub.sandrobina.me" spellcheck="false" autocomplete="off">
+      </label>
+      <label class="field">
+        <span>唯一管理员账号</span>
+        <input class="input" id="gateAdminUser" type="text" value="admin" placeholder="admin" autocomplete="username">
+      </label>
+      <label class="field">
+        <span>管理员密码</span>
+        <input class="input" id="gateAdminPass" type="password" placeholder="输入唯一管理员密码" autocomplete="current-password">
+      </label>
+      <div class="modal-error" id="gateLoginError" hidden></div>
+      <button class="btn primary wide" type="submit" id="btnGateLogin">登录管理端控制台</button>
+    </form>
+  </div>
+</section>
+
 <header class="topbar">
   <div class="brand">
     <div class="logo"><svg><use href="#i-swap"/></svg></div>
@@ -76,6 +109,10 @@
     <div class="chip daemon-chip" id="chipDaemon" data-state="off">
       <span class="dot"></span><span class="chip-value" id="daemonChipText">守护未运行</span>
     </div>
+    <div class="chip chip-admin-user" id="chipAdminAccount" hidden data-state="ok" title="当前已登录唯一管理员账号">
+      <span class="dot"></span><span class="chip-value" id="topAdminUserText">admin</span>
+      <button class="chip-inline-btn" id="btnTopAdminLogout" type="button" title="退出管理员登录并暂停本机互联与客机沙箱">退出</button>
+    </div>
   </div>
 </header>
 
@@ -104,8 +141,8 @@
       <article class="panel pairs-panel">
         <div class="panel-head">
           <div class="panel-title">
-            <h2>同步文件夹</h2>
-            <p>任意一端修改，几秒内出现在另一端</p>
+            <h2>同步文件夹 <span class="net-sec-pill star" style="margin-left:6px">仅限管理员主机互通</span></h2>
+            <p>管理员主机设备之间可自由选定任意目录双向同步；客机端固定使用各自账号隔离目录 <code>~/smac-guests/&lt;账号名&gt;/</code></p>
           </div>
           <div class="quick-bar">
             <button class="btn ghost" id="btnDiscoverPeers" type="button" title="自动识别已配对主机并同步显示其共享的同步文件夹"><svg><use href="#i-link"/></svg>识别已配对目录</button>
@@ -705,9 +742,9 @@
     </div>
     <div class="modal-body">
       <label class="field">
-        <span>目标设备</span>
+        <span>目标管理员主机</span>
         <select class="select" id="addDevice" aria-describedby="addDeviceHint"></select>
-        <small class="hint" id="addDeviceHint">选择已在「远程设备 · 客机」中添加的目标 SSH 设备。</small>
+        <small class="hint" id="addDeviceHint">自定义目录双向同步仅限已登录同一管理员账号的主机设备之间使用；客机设备自动绑定固定隔离目录 ~/smac-guests/&lt;账号名&gt;/。</small>
       </label>
       <label class="field">
         <span>本机文件夹</span>
@@ -945,9 +982,13 @@
       <label class="field" id="huPasswordRow"><span>初始登录密码（至少 4 位）</span><input class="input" id="huPassword" type="password" placeholder="客机端凭此账号密码登录接入" autocomplete="new-password"></label>
       <label class="field"><span>7×24h 滚动周限额（加权 Token）</span><input class="input" id="huLimit" type="number" min="0" step="100000" value="1000000"></label>
       <label class="field"><span>备注</span><input class="input" id="huNotes" placeholder="部门 / 用途备注（可选）"></label>
-      <label class="check-row" style="margin:2px 0 12px">
+      <label class="check-row" style="margin:2px 0 8px">
         <input type="checkbox" id="huAutoApprove">
         <span>免审自动通过握手（信任账号：客户端向管理员主机发起握手时无需手动批准）</span>
+      </label>
+      <label class="check-row" style="margin:2px 0 12px">
+        <input type="checkbox" id="huAllowHostSubs">
+        <span>允许客机 Agent 复用主机本地订阅（默认关闭：客机仅绑定该账号的云端分发 API 额度与模型权限）</span>
       </label>
       <div class="modal-error" id="huError" hidden></div>
     </div>

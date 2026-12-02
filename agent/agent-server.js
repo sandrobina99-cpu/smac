@@ -19,8 +19,10 @@ const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 const { StringDecoder } = require('string_decoder');
 const guestEnv = require('./guest-env');
+const cloudHub = require('./cloud-hub-agent');
 
 const IS_WIN = process.platform === 'win32';
+const GUEST_MODE = process.env.SMAC_GUEST_MODE === '1';
 const DIR = process.env.SMAC_AGENT_DIR
   ? path.resolve(process.env.SMAC_AGENT_DIR)
   : path.join(os.homedir(), '.smac-agent');
@@ -66,9 +68,10 @@ const SMAC_MCP_TOOLS_CSV = [
 const AGY_KEY_MARKER = path.join(DIR, 'agy-key-mode.json');
 const AGY_SETTINGS = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'settings.json');
 const AGY_MCP_CONFIG = path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json');
-const BACKEND_IDS = ['dsh', 'hermes', 'codex', 'claude', 'agy', 'workbuddy', 'qoder', 'opencode'];
+const BACKEND_IDS = ['smac-hub', 'dsh', 'hermes', 'codex', 'claude', 'agy', 'workbuddy', 'qoder', 'opencode'];
 const BACKEND_SET = new Set(BACKEND_IDS);
 const BACKEND_LABELS = {
+  'smac-hub': '云端分发 API · Agent',
   dsh: 'DeepSeek Harness',
   hermes: 'Hermes Agent',
   codex: 'Codex CLI',
@@ -101,6 +104,7 @@ let TOKEN = '';
 let server = null;
 let turn = null;
 let runningChild = null;
+let activeCloudAbort = null;
 let authState = null;
 let codexAuthState = null;
 const codexModelsCache = { at: 0, data: null };
@@ -137,11 +141,12 @@ function writeJson(file, value) {
 
 function normalizeBackend(value) {
   const id = String(value || '').trim().toLowerCase();
-  return BACKEND_SET.has(id) ? id : 'hermes';
+  if (BACKEND_SET.has(id)) return id;
+  return GUEST_MODE ? 'smac-hub' : 'hermes';
 }
 
 function backendLabel(value) {
-  return BACKEND_LABELS[normalizeBackend(value)] || BACKEND_LABELS.hermes;
+  return BACKEND_LABELS[normalizeBackend(value)] || (GUEST_MODE ? BACKEND_LABELS['smac-hub'] : BACKEND_LABELS.hermes);
 }
 
 // Access-style binding: the console stores the keys locally and uploads them
@@ -216,6 +221,38 @@ function isForbiddenRoot(full) {
 }
 
 function loadRoots() {
+  if (GUEST_MODE) {
+    const gcfg = cloudHub.getGuestConfig(DIR);
+    const saved = readJson(ROOTS_FILE) || {};
+    const roots = [];
+    const problems = [];
+    if (gcfg.rootPath) {
+      const forbidden = isForbiddenRoot(gcfg.rootPath);
+      if (forbidden) {
+        problems.push(forbidden + ': ' + gcfg.rootPath);
+      } else {
+        try {
+          fs.mkdirSync(gcfg.rootPath, { recursive: true });
+          roots.push({ label: gcfg.workspaceLabel, path: gcfg.rootPath });
+        } catch (error) {
+          problems.push('无法访问沙箱根目录: ' + error.message);
+        }
+      }
+    } else {
+      problems.push('未配置客机沙箱根目录 (SMAC_GUEST_ROOT)');
+    }
+    const requestedBackend = normalizeBackend(saved.backend || 'smac-hub');
+    const backend = gcfg.allowHostSubscriptions ? requestedBackend : 'smac-hub';
+    return {
+      device: gcfg.hostName + (gcfg.username ? (' · @' + gcfg.username) : ''),
+      roots,
+      problems,
+      backend,
+      provider: backend === 'smac-hub' ? 'smac-hub' : (saved.provider ? String(saved.provider) : ''),
+      model: saved.model ? String(saved.model) : '',
+      timeoutSeconds: Math.min(Math.max(Number(saved.timeoutSeconds) || 900, 60), 7200)
+    };
+  }
   const data = readJson(ROOTS_FILE);
   const raw = data && Array.isArray(data.roots) ? data.roots : (Array.isArray(data) ? data : []);
   const roots = [];
@@ -3085,6 +3122,15 @@ function startTurn(body) {
     effectivePrompt = header + '\n\n' + prompt;
   }
 
+  if (GUEST_MODE) {
+    const gcfg = cloudHub.getGuestConfig(DIR);
+    if (!gcfg.allowHostSubscriptions && config.backend !== 'smac-hub') {
+      return { code: 403, error: '管理员未开放主机本地订阅复用，当前账号默认使用云端分发 API · Agent。' };
+    }
+  }
+  if (config.backend === 'smac-hub') {
+    return startCloudHubTurn({ prompt: effectivePrompt, displayPrompt: prompt, config, root, work, reasoning, body });
+  }
   if (image && config.backend !== 'hermes' && config.backend !== 'codex') {
     return { code: 400, error: backendLabel(config.backend) + ' 后端暂不支持原生图片通道；请以文件方式上传或切换 Codex / Hermes。' };
   }
@@ -4063,6 +4109,79 @@ function startQoderTurn(options) {
   return { code: 200, turn: thisTurn };
 }
 
+function startCloudHubTurn(options) {
+  const { prompt, displayPrompt, config, root, work, reasoning, body } = options;
+  const sessionName = sanitizeSession(body.sessionName);
+  const id = newTurnId();
+  const model = String(body.model || config.model || '').trim().slice(0, 160);
+  const thisTurn = {
+    id,
+    status: 'running',
+    prompt: displayPrompt || prompt,
+    sessionName,
+    sessionId: sessionName,
+    root: root.path,
+    rootLabel: root.label,
+    workdir: work.rel,
+    workdirPath: work.path,
+    backend: 'smac-hub',
+    provider: 'smac-hub',
+    model,
+    reasoning: reasoning || '',
+    fast: false,
+    image: '',
+    images: [],
+    imageCandidates: [],
+    usage: null,
+    startedAt: new Date().toISOString(),
+    endedAt: '',
+    durationMs: null,
+    exitCode: 0,
+    answer: '',
+    activity: '',
+    raw: '',
+    error: '',
+    note: '',
+    historySaved: false,
+    events: []
+  };
+  turn = thisTurn;
+  eventSeq = 0;
+  beginHistoryTurn(thisTurn);
+  const ctrl = new AbortController();
+  activeCloudAbort = ctrl;
+  emit({ type: 'state', turn: publicTurnOf(thisTurn) }, thisTurn);
+  log('turn ' + id + ' start backend=smac-hub root=' + root.path + ' workdir=' + (work.rel || '.') + ' model=' + (model || 'auto'));
+
+  cloudHub.runCloudHubLoop({
+    agentDir: DIR,
+    turnObj: thisTurn,
+    prompt,
+    rootPath: root.path,
+    workdirPath: work.path,
+    model,
+    reasoning: reasoning || '',
+    signal: ctrl.signal,
+    emit: (ev, t) => emit(ev, t),
+    finishTurn: t => {
+      if (activeCloudAbort === ctrl) activeCloudAbort = null;
+      discoverTurnImages(t);
+      finishHistoryTurn(t);
+    }
+  }).catch(err => {
+    if (activeCloudAbort === ctrl) activeCloudAbort = null;
+    if (thisTurn.status === 'running') {
+      thisTurn.status = 'error';
+      thisTurn.error = String((err && err.message) || err);
+      thisTurn.endedAt = new Date().toISOString();
+      thisTurn.durationMs = Date.parse(thisTurn.endedAt) - Date.parse(thisTurn.startedAt);
+      finishHistoryTurn(thisTurn);
+      emit({ type: 'done', turn: publicTurnOf(thisTurn) }, thisTurn);
+    }
+  });
+  return { code: 200, turn: thisTurn };
+}
+
 function cancelTurn() {
   if (!turn || turn.status !== 'running') { return { code: 200, cancelled: false, turn: publicTurn() }; }
   const t = turn;
@@ -4073,6 +4192,7 @@ function cancelTurn() {
   t.answer = String(t.answer || '').replace(/\s+$/, '');
   t.activity = String(t.activity || '').replace(/\s+$/, '');
   finishHistoryTurn(t);
+  if (activeCloudAbort) { try { activeCloudAbort.abort(); } catch { } activeCloudAbort = null; }
   killTree(runningChild);
   emit({ type: 'done', turn: publicTurnOf(t) }, t);
   return { code: 200, cancelled: true, turn: publicTurnOf(t) };
@@ -4110,6 +4230,7 @@ async function interruptTurn() {
   t.answer = String(t.answer || '').replace(/\s+$/, '');
   t.activity = String(t.activity || '').replace(/\s+$/, '');
   finishHistoryTurn(t);
+  if (activeCloudAbort) { try { activeCloudAbort.abort(); } catch { } activeCloudAbort = null; }
   killTree(child);
   emit({ type: 'done', turn: publicTurnOf(t) }, t);
   await waitForChildExit(child, 4000);
@@ -4668,6 +4789,13 @@ async function handle(req, res) {
   if (!url.pathname.startsWith('/api/')) { sendText(res, 404, 'not found'); return; }
   if (!tokenOk(req, url)) { sendJson(res, 401, { error: 'token 无效' }); return; }
 
+  if (url.pathname === '/api/sync/manifest' || url.pathname === '/api/sync/file') {
+    const cfg = loadRoots();
+    const rootPath = cfg.roots[0] ? cfg.roots[0].path : '';
+    const handled = await cloudHub.handleSyncHttp(req, res, url, rootPath, sendJson);
+    if (handled) return;
+  }
+
   if (req.method === 'GET' && url.pathname === '/api/env') {
     sendJson(res, 200, guestEnv.detectAll());
     return;
@@ -4675,28 +4803,31 @@ async function handle(req, res) {
 
   if (req.method === 'GET' && url.pathname === '/api/info') {
     if (url.searchParams.get('health') === '1') {
-      sendJson(res, 200, { ok: true, port: PORT, startedAt });
+      sendJson(res, 200, { ok: true, port: PORT, startedAt, guestMode: GUEST_MODE });
       return;
     }
     const refresh = url.searchParams.get('refresh') === '1';
+    const gcfg = GUEST_MODE ? cloudHub.getGuestConfig(DIR) : null;
     const config = loadRoots();
     const backend = config.backend;
-    const models = backend === 'dsh' ? listDshModels()
-      : backend === 'codex' ? await listCodexModels(refresh)
-        : backend === 'claude' ? listClaudeModels()
-          : backend === 'agy' ? listAgyModels(refresh)
-            : backend === 'workbuddy' ? listWorkBuddyModels(refresh)
-              : backend === 'qoder' ? listQoderModels(refresh)
-                : backend === 'opencode' ? listOpencodeModels()
-                  : listModels();
-    const dsh = findDsh();
-    const hermes = findHermes();
-    const codex = findCodex();
-    const claude = findClaude();
-    const agy = findAgy();
-    const workbuddy = findWorkBuddy();
-    const qoder = findQoder();
-    const opencode = findOpencode();
+    const models = backend === 'smac-hub' ? await cloudHub.listCloudHubModels(DIR, refresh)
+      : backend === 'dsh' ? listDshModels()
+        : backend === 'codex' ? await listCodexModels(refresh)
+          : backend === 'claude' ? listClaudeModels()
+            : backend === 'agy' ? listAgyModels(refresh)
+              : backend === 'workbuddy' ? listWorkBuddyModels(refresh)
+                : backend === 'qoder' ? listQoderModels(refresh)
+                  : backend === 'opencode' ? listOpencodeModels()
+                    : listModels();
+    const allowHostSubs = !GUEST_MODE || Boolean(gcfg && gcfg.allowHostSubscriptions);
+    const dsh = allowHostSubs ? findDsh() : '';
+    const hermes = allowHostSubs ? findHermes() : '';
+    const codex = allowHostSubs ? findCodex() : '';
+    const claude = allowHostSubs ? findClaude() : '';
+    const agy = allowHostSubs ? findAgy() : '';
+    const workbuddy = allowHostSubs ? findWorkBuddy() : '';
+    const qoder = allowHostSubs ? findQoder() : '';
+    const opencode = allowHostSubs ? findOpencode() : '';
     const claudeState = claude ? claudeAuthState() : { error: '远端没有安装 Claude Code CLI' };
     const agyState = agy
       ? (backend === 'agy' && models.error ? { error: models.error } : agyAuthState())
@@ -4704,14 +4835,15 @@ async function handle(req, res) {
     const codexPrepared = backend === 'codex' && codex
       ? prepareCodexHome(config.roots[0] && config.roots[0].path, config.provider)
       : { error: codex ? '' : '远端没有找到 Codex CLI' };
-    const authError = backend === 'dsh' ? (dsh ? (models.error || '') : '远端没有安装 DeepSeek Harness')
-      : backend === 'codex' ? (codexPrepared.error || models.error || '')
-        : backend === 'claude' ? (claudeState.error || '')
-          : backend === 'agy' ? (agyState.error || models.error || '')
-            : backend === 'workbuddy' ? (workbuddy ? (models.error || '') : '远端没有检测到 WorkBuddy（CN / 国际版）')
-              : backend === 'qoder' ? (qoder ? (models.error || '') : '远端没有检测到 Qoder（CN / 国际版）')
-                : backend === 'opencode' ? (opencode ? '' : '远端没有安装 OpenCode CLI')
-                  : prepareAuth();
+    const authError = backend === 'smac-hub' ? (models.error || '')
+      : backend === 'dsh' ? (dsh ? (models.error || '') : '远端没有安装 DeepSeek Harness')
+        : backend === 'codex' ? (codexPrepared.error || models.error || '')
+          : backend === 'claude' ? (claudeState.error || '')
+            : backend === 'agy' ? (agyState.error || models.error || '')
+              : backend === 'workbuddy' ? (workbuddy ? (models.error || '') : '远端没有检测到 WorkBuddy（CN / 国际版）')
+                : backend === 'qoder' ? (qoder ? (models.error || '') : '远端没有检测到 Qoder（CN / 国际版）')
+                  : backend === 'opencode' ? (opencode ? '' : '远端没有安装 OpenCode CLI')
+                    : prepareAuth();
     const validProviders = Array.isArray(models.providers) ? models.providers : [];
     const chosenProviderObj = validProviders.find(p => p.id === config.provider) || validProviders.find(p => p.id === models.defaultProvider) || validProviders[0];
     const resolvedProvider = chosenProviderObj ? chosenProviderObj.id : (models.defaultProvider || '');
@@ -4719,14 +4851,26 @@ async function handle(req, res) {
     const resolvedModel = (config.model && validModels.includes(config.model))
       ? config.model
       : (models.defaultModel || validModels[0] || '');
+    const smacHubReady = Boolean(gcfg && gcfg.apiBaseUrl && gcfg.apiKey);
+    const allowedBackends = GUEST_MODE
+      ? (allowHostSubs
+          ? ['smac-hub', 'dsh', 'hermes', 'codex', 'claude', 'agy', 'workbuddy', 'qoder', 'opencode']
+          : ['smac-hub'])
+      : ['dsh', 'hermes', 'codex', 'claude', 'agy', 'workbuddy', 'qoder', 'opencode'];
     sendJson(res, 200, {
       ok: true,
       device: config.device,
       port: PORT,
+      guestMode: GUEST_MODE,
+      guestUser: gcfg ? gcfg.username : '',
+      guestWorkspaceLabel: gcfg ? gcfg.workspaceLabel : '',
+      allowHostSubscriptions: allowHostSubs,
+      allowedBackends,
       roots: config.roots,
       problems: config.problems,
       backend,
       backends: {
+        'smac-hub': smacHubReady,
         dsh: Boolean(dsh),
         hermes: Boolean(hermes),
         codex: Boolean(codex),
@@ -4740,6 +4884,7 @@ async function handle(req, res) {
       model: resolvedModel,
       defaultProvider: models.defaultProvider,
       defaultModel: models.defaultModel,
+      'smac-hub': smacHubReady,
       dsh: Boolean(dsh),
       hermes: Boolean(hermes),
       codex: Boolean(codex),
@@ -4763,7 +4908,12 @@ async function handle(req, res) {
   if (req.method === 'GET' && url.pathname === '/api/models') {
     const want = String(url.searchParams.get('backend') || '');
     const refresh = url.searchParams.get('refresh') === '1';
-    const backend = want ? normalizeBackend(want) : loadRoots().backend;
+    const gcfg = GUEST_MODE ? cloudHub.getGuestConfig(DIR) : null;
+    let backend = want ? normalizeBackend(want) : loadRoots().backend;
+    if (GUEST_MODE && gcfg && !gcfg.allowHostSubscriptions && backend !== 'smac-hub') {
+      sendJson(res, 403, { error: '管理员未开启主机本地订阅复用，当前账号仅允许使用云端分发 API。' });
+      return;
+    }
     if (refresh) {
       codexModelsCache.at = 0;
       agyModelsCache.at = 0;
@@ -4771,14 +4921,15 @@ async function handle(req, res) {
       qoderModelsCache.at = 0;
       claudeAuthCache.at = 0;
     }
-    sendJson(res, 200, backend === 'dsh' ? listDshModels()
-      : backend === 'codex' ? await listCodexModels(refresh)
-        : backend === 'claude' ? listClaudeModels()
-          : backend === 'agy' ? listAgyModels(refresh)
-            : backend === 'workbuddy' ? listWorkBuddyModels(refresh)
-              : backend === 'qoder' ? listQoderModels(refresh)
-                : backend === 'opencode' ? listOpencodeModels()
-                  : listModels());
+    sendJson(res, 200, backend === 'smac-hub' ? await cloudHub.listCloudHubModels(DIR, refresh)
+      : backend === 'dsh' ? listDshModels()
+        : backend === 'codex' ? await listCodexModels(refresh)
+          : backend === 'claude' ? listClaudeModels()
+            : backend === 'agy' ? listAgyModels(refresh)
+              : backend === 'workbuddy' ? listWorkBuddyModels(refresh)
+                : backend === 'qoder' ? listQoderModels(refresh)
+                  : backend === 'opencode' ? listOpencodeModels()
+                    : listModels());
     return;
   }
 
@@ -4851,8 +5002,21 @@ async function handle(req, res) {
     }
     const body = await readBody(req, 64 * 1024);
     const backend = normalizeBackend(body.backend);
+    if (GUEST_MODE) {
+      const gcfg = cloudHub.getGuestConfig(DIR);
+      if (!gcfg.allowHostSubscriptions && backend !== 'smac-hub') {
+        sendJson(res, 403, { error: '管理员未允许该账号复用主机本地订阅，请继续使用云端分发 API · Agent。' });
+        return;
+      }
+    }
     const rootPath = (loadRoots().roots[0] || {}).path;
-    if (backend === 'dsh') {
+    if (backend === 'smac-hub') {
+      const gcfg = cloudHub.getGuestConfig(DIR);
+      if (!gcfg.apiBaseUrl || !gcfg.apiKey) {
+        sendJson(res, 400, { error: '当前账号尚未绑定云端分发 API 凭证。' });
+        return;
+      }
+    } else if (backend === 'dsh') {
       if (!findDsh()) {
         sendJson(res, 400, { error: '远端没有安装 DeepSeek Harness。' });
         return;
@@ -4912,14 +5076,15 @@ async function handle(req, res) {
     sendJson(res, 200, {
       ok: true,
       backend,
-      models: backend === 'dsh' ? listDshModels()
-        : backend === 'codex' ? await listCodexModels(true)
-          : backend === 'claude' ? listClaudeModels()
-            : backend === 'agy' ? listAgyModels(true)
-              : backend === 'workbuddy' ? listWorkBuddyModels(true)
-                : backend === 'qoder' ? listQoderModels(true)
-                  : backend === 'opencode' ? listOpencodeModels()
-                    : listModels()
+      models: backend === 'smac-hub' ? await cloudHub.listCloudHubModels(DIR, true)
+        : backend === 'dsh' ? listDshModels()
+          : backend === 'codex' ? await listCodexModels(true)
+            : backend === 'claude' ? listClaudeModels()
+              : backend === 'agy' ? listAgyModels(true)
+                : backend === 'workbuddy' ? listWorkBuddyModels(true)
+                  : backend === 'qoder' ? listQoderModels(true)
+                    : backend === 'opencode' ? listOpencodeModels()
+                      : listModels()
     });
     return;
   }
@@ -5031,9 +5196,24 @@ function main() {
   cleanupUploads();
   cleanupTurns();
   cleanupHistory();
+  if (GUEST_MODE) {
+    const gcfg = cloudHub.getGuestConfig(DIR);
+    if (gcfg.rootPath) {
+      fs.mkdirSync(gcfg.rootPath, { recursive: true });
+      const prev = readJson(ROOTS_FILE) || {};
+      writeJson(ROOTS_FILE, {
+        device: gcfg.hostName + (gcfg.username ? (' · @' + gcfg.username) : ''),
+        roots: [{ label: gcfg.workspaceLabel, path: gcfg.rootPath }],
+        backend: gcfg.allowHostSubscriptions ? normalizeBackend(prev.backend || 'smac-hub') : 'smac-hub',
+        provider: prev.provider || 'smac-hub',
+        model: prev.model || ''
+      });
+    }
+  }
   writeAgentConfig();
 
-  TOKEN = crypto.randomBytes(24).toString('hex');
+  const fixedToken = GUEST_MODE ? cloudHub.getGuestConfig(DIR).fixedToken : '';
+  TOKEN = fixedToken || crypto.randomBytes(24).toString('hex');
   const writeServer = port => {
     writeJson(SERVER_FILE, {
       pid: process.pid,

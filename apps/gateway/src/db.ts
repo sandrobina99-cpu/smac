@@ -36,6 +36,7 @@ export interface DbUserRecord {
   model_access_mode: 'all_except_denied' | 'allow_list';
   notes: string;
   auto_approve_handshake?: number;
+  allow_host_subscriptions?: number;
   created_at: number;
   updated_at: number;
 }
@@ -74,6 +75,11 @@ export interface DbGuestDeviceRecord {
   host_admin_name?: string;
   handshake_status?: string;
   pending_command_json?: string | null;
+  client_public_key?: string;
+  sandbox_port?: number;
+  sandbox_token_enc?: string;
+  sandbox_workspace_dir?: string;
+  sandbox_ready?: number;
   last_seen_at: number;
   created_at: number;
   updated_at: number;
@@ -237,10 +243,16 @@ export function openDatabase(dbPath: string, seed: SeedOptions): DatabaseSync {
   `);
 
   ensureColumn(db, 'users', 'auto_approve_handshake', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'users', 'allow_host_subscriptions', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'guest_devices', 'host_admin_node_id', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'guest_devices', 'host_admin_name', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'guest_devices', 'handshake_status', "TEXT NOT NULL DEFAULT 'connected'");
   ensureColumn(db, 'guest_devices', 'pending_command_json', 'TEXT');
+  ensureColumn(db, 'guest_devices', 'client_public_key', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'guest_devices', 'sandbox_port', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'guest_devices', 'sandbox_token_enc', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'guest_devices', 'sandbox_workspace_dir', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'guest_devices', 'sandbox_ready', 'INTEGER NOT NULL DEFAULT 0');
 
   const now = Date.now();
   const adminCountRow = db

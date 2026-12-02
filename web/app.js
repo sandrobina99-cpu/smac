@@ -113,6 +113,10 @@ function remoteDevices() {
   return list;
 }
 
+function adminSyncDevices() {
+  return remoteDevices().filter(item => Boolean(item.isAdminNode));
+}
+
 function deviceById(id) {
   if (!id) return null;
   return allDevices().find(item => item.id === id) || null;
@@ -198,11 +202,32 @@ function getAddRemoteRoot() {
   return state.addDeviceId ? '~/Documents' : getSyncRemoteDir();
 }
 
+function fillAdminSyncSelect(select, selected) {
+  if (!select) return '';
+  const legacyMac = hasLegacyMacTarget();
+  const devices = adminSyncDevices();
+  const signature = JSON.stringify(['admin-only', legacyMac, devices.map(item => [item.id, item.name, item.os])]);
+  if (select.dataset.signature !== signature) {
+    select.dataset.signature = signature;
+    const prefix = legacyMac
+      ? '<option value="">Mac（管理员主机默认）</option>'
+      : (devices.length ? '' : '<option value="">暂无其他管理员主机（登录同一管理员账号后自动互联）</option>');
+    select.innerHTML = prefix + devices.map(item => {
+      const os = item.os ? ' · ' + item.os : '';
+      return '<option value="' + escapeHtml(item.id) + '">★ ' + escapeHtml(item.name + os) + '</option>';
+    }).join('');
+  }
+  const valid = devices.some(item => item.id === selected);
+  const value = valid ? selected : (legacyMac ? '' : (devices[0] ? devices[0].id : ''));
+  if (select.value !== value) select.value = value;
+  return value;
+}
+
 function renderDeviceSelects() {
   const sendSelect = $('#sendDevice');
   const addSelect = $('#addDevice');
   state.sendDeviceId = fillDeviceSelect(sendSelect, state.sendDeviceId || '');
-  state.addDeviceId = fillDeviceSelect(addSelect, state.addDeviceId || '');
+  state.addDeviceId = fillAdminSyncSelect(addSelect, state.addDeviceId || '');
   updateSendTarget();
   updateAddDeviceMode();
   if (!$('#addModal').hidden) updateSuggestedRemote();
@@ -218,6 +243,7 @@ async function api(path, options) {
   }
   if (!response.ok) {
     const error = new Error((data && (data.error || data.output)) || '请求失败 (' + response.status + ')');
+    error.status = response.status;
     error.payload = data;
     throw error;
   }
@@ -762,11 +788,18 @@ function renderLog(payload) {
 // ---------- data refresh ----------
 
 async function refreshState() {
+  if (window.SmacHub && typeof window.SmacHub.isLoggedIn === 'function' && !window.SmacHub.isLoggedIn()) {
+    return;
+  }
   const serial = ++state.refreshSerial;
   let data;
   try {
     data = await api('/api/state');
   } catch (error) {
+    if (error && error.status === 401 && window.SmacHub && typeof window.SmacHub.handleUnauthorized === 'function') {
+      window.SmacHub.handleUnauthorized();
+      return;
+    }
     if (serial === state.refreshSerial) $('#footStamp').textContent = '控制台连接中断';
     return;
   }
@@ -797,7 +830,7 @@ async function refreshState() {
     const topoSig = JSON.stringify([
       data.localAdminNodeId || '',
       (data.adminNodes || []).map(n => [n.id, n.online, n.primaryIp]),
-      (data.devices || []).map(d => [d.id, d.isAdminNode, d.hostAdminNodeId, d.handshakeStatus, d.guestDisconnected, Boolean(d.pendingCommand)])
+      (data.devices || []).map(d => [d.id, d.isAdminNode, d.hostAdminNodeId, d.handshakeStatus, d.guestDisconnected, Boolean(d.pendingCommand), Boolean(d.sandboxReady), d.sandboxPort || 0, Boolean(d.allowHostSubscriptions)])
     ]);
     if (topoSig !== state.lastTopoSig) {
       state.lastTopoSig = topoSig;
@@ -808,6 +841,9 @@ async function refreshState() {
 }
 
 async function refreshLog() {
+  if (window.SmacHub && typeof window.SmacHub.isLoggedIn === 'function' && !window.SmacHub.isLoggedIn()) {
+    return;
+  }
   try {
     const payload = await api('/api/log?kind=' + state.logKind + '&lines=200');
     renderLog(payload);
@@ -1887,6 +1923,14 @@ window.setView = setView;
 // ---------- 客机快捷操作与安装包配对 ----------
 
 function openAddSyncForDevice(deviceId) {
+  if (deviceId) {
+    const target = deviceById(deviceId);
+    if (target && !target.isAdminNode) {
+      const acct = target.accountUsername || 'guest';
+      toast('客机设备不支持自定义多目录同步；该客机已固定绑定隔离目录 ~/smac-guests/' + acct + '/ 并自动双向同步', 'info', 4800);
+      return;
+    }
+  }
   resetAddForm();
   state.addDeviceId = deviceId || '';
   const deviceSelect = $('#addDevice');
@@ -2511,6 +2555,17 @@ function wire() {
 
 async function boot() {
   wire();
+  window.onSmacAuthChange = loggedIn => {
+    if (loggedIn) {
+      refreshState();
+      refreshLog();
+      if (window.SmacRemote) window.SmacRemote.loadDevices();
+    }
+  };
+  if (window.SmacHub) {
+    window.SmacHub.init();
+    await window.SmacHub.loadHubState();
+  }
   applyView(location.hash === '#hub' ? 'hub' : (location.hash === '#remote' ? 'remote' : (location.hash === '#agent' ? 'agent' : 'files')), false);
   const footAddr = $('#footAddr');
   if (footAddr && location.host) footAddr.textContent = location.host;

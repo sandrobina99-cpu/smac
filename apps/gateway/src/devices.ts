@@ -20,6 +20,7 @@ interface JoinedGuestDeviceRow extends DbGuestDeviceRecord {
   account_username: string;
   account_display_name: string;
   account_enabled: number;
+  account_allow_host_subscriptions?: number;
 }
 
 export interface UpsertGuestDeviceInput {
@@ -36,10 +37,20 @@ export interface UpsertGuestDeviceInput {
   zerotierNetworkId?: string;
   connected?: boolean;
   sshAuthorized?: boolean;
+  clientPublicKey?: string;
   env?: Record<string, unknown> | null;
 }
 
-function mapDeviceRow(row: JoinedGuestDeviceRow): GuestDeviceBinding {
+function sanitizeSshPublicKey(raw: unknown): string {
+  const line = String(raw || '').split(/\r?\n/)[0].trim();
+  if (!line || line.length > 2048) return '';
+  if (!/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com)\s+[A-Za-z0-9+/=]+(?:\s+[^\r\n]*)?$/.test(line)) {
+    return '';
+  }
+  return line;
+}
+
+function mapDeviceRow(row: JoinedGuestDeviceRow, masterKey?: Buffer): GuestDeviceBinding {
   let env: Record<string, unknown> | null = null;
   if (row.env_json) {
     try {
@@ -64,6 +75,14 @@ function mapDeviceRow(row: JoinedGuestDeviceRow): GuestDeviceBinding {
   )
     ? (rawHandshake as HandshakeStatus)
     : 'connected';
+  let sandboxToken: string | undefined;
+  if (masterKey && row.sandbox_token_enc) {
+    try {
+      sandboxToken = decryptSecret(row.sandbox_token_enc, masterKey);
+    } catch {
+      sandboxToken = undefined;
+    }
+  }
   return {
     id: row.id,
     userId: Number(row.user_id),
@@ -86,6 +105,12 @@ function mapDeviceRow(row: JoinedGuestDeviceRow): GuestDeviceBinding {
     zerotierNetworkId: row.zerotier_network_id || '',
     connected: Number(row.connected) === 1,
     sshAuthorized: Number(row.ssh_authorized) === 1,
+    clientPublicKey: row.client_public_key || '',
+    sandboxPort: Number(row.sandbox_port) || 0,
+    ...(sandboxToken !== undefined ? { sandboxToken } : {}),
+    sandboxWorkspaceDir: row.sandbox_workspace_dir || '',
+    sandboxReady: Number(row.sandbox_ready) === 1,
+    allowHostSubscriptions: Number(row.account_allow_host_subscriptions) === 1,
     env,
     lastSeenAt: Number(row.last_seen_at) || 0,
     createdAt: Number(row.created_at) || 0,
@@ -96,13 +121,15 @@ function mapDeviceRow(row: JoinedGuestDeviceRow): GuestDeviceBinding {
 export function listAllBoundDevices(
   db: DatabaseSync,
   filterUserId?: number | null,
+  masterKey?: Buffer,
 ): GuestDeviceBinding[] {
   const baseSql = `
     SELECT
       g.*,
       u.username AS account_username,
       u.display_name AS account_display_name,
-      u.enabled AS account_enabled
+      u.enabled AS account_enabled,
+      u.allow_host_subscriptions AS account_allow_host_subscriptions
     FROM guest_devices g
     INNER JOIN users u ON u.id = g.user_id
   `;
@@ -113,19 +140,21 @@ export function listAllBoundDevices(
     : (db
         .prepare(`${baseSql} ORDER BY g.connected DESC, g.last_seen_at DESC`)
         .all() as unknown as JoinedGuestDeviceRow[]);
-  return rows.map(mapDeviceRow);
+  return rows.map((row) => mapDeviceRow(row, masterKey));
 }
 
 export function listBoundDevicesForUser(
   db: DatabaseSync,
   user: Pick<DbUserRecord, 'id'>,
+  masterKey?: Buffer,
 ): GuestDeviceBinding[] {
-  return listAllBoundDevices(db, user.id);
+  return listAllBoundDevices(db, user.id, masterKey);
 }
 
 export function getBoundDeviceById(
   db: DatabaseSync,
   deviceId: string,
+  masterKey?: Buffer,
 ): GuestDeviceBinding | null {
   const row = db
     .prepare(
@@ -133,13 +162,14 @@ export function getBoundDeviceById(
          g.*,
          u.username AS account_username,
          u.display_name AS account_display_name,
-         u.enabled AS account_enabled
+         u.enabled AS account_enabled,
+         u.allow_host_subscriptions AS account_allow_host_subscriptions
        FROM guest_devices g
        INNER JOIN users u ON u.id = g.user_id
        WHERE g.id = ?`,
     )
     .get(deviceId) as unknown as JoinedGuestDeviceRow | undefined;
-  return row ? mapDeviceRow(row) : null;
+  return row ? mapDeviceRow(row, masterKey) : null;
 }
 
 export function upsertBoundDevice(
@@ -186,14 +216,17 @@ export function upsertBoundDevice(
   const envJson = input.env !== undefined
     ? (input.env ? JSON.stringify(input.env) : null)
     : (existing?.env_json ?? null);
+  const clientPublicKey = input.clientPublicKey !== undefined
+    ? sanitizeSshPublicKey(input.clientPublicKey) || (existing?.client_public_key ?? '')
+    : (existing?.client_public_key ?? '');
 
   if (existing) {
     db.prepare(
       `UPDATE guest_devices
        SET user_id = ?, device_name = ?, hostname = ?, os = ?, ssh_user = ?, ssh_port = ?,
            primary_ip = ?, fallback_ip = ?, zerotier_ip = ?, zerotier_node_id = ?,
-           zerotier_network_id = ?, connected = ?, ssh_authorized = ?, env_json = ?,
-           last_seen_at = ?, updated_at = ?
+           zerotier_network_id = ?, connected = ?, ssh_authorized = ?, client_public_key = ?,
+           env_json = ?, last_seen_at = ?, updated_at = ?
        WHERE id = ?`,
     ).run(
       userId,
@@ -209,6 +242,7 @@ export function upsertBoundDevice(
       zerotierNetworkId,
       connected,
       sshAuthorized,
+      clientPublicKey,
       envJson,
       now,
       now,
@@ -219,9 +253,9 @@ export function upsertBoundDevice(
       `INSERT INTO guest_devices (
          id, user_id, device_name, hostname, os, ssh_user, ssh_port,
          primary_ip, fallback_ip, zerotier_ip, zerotier_node_id, zerotier_network_id,
-         connected, ssh_authorized, env_json, last_seen_at, created_at, updated_at
+         connected, ssh_authorized, client_public_key, env_json, last_seen_at, created_at, updated_at
        )
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       userId,
@@ -237,6 +271,7 @@ export function upsertBoundDevice(
       zerotierNetworkId,
       connected,
       sshAuthorized,
+      clientPublicKey,
       envJson,
       now,
       now,
@@ -284,7 +319,9 @@ export function markDeviceDisconnected(
   db.prepare(
     `UPDATE guest_devices
      SET connected = 0, ssh_authorized = 0, handshake_status = 'disconnected',
-         host_admin_node_id = '', host_admin_name = '', updated_at = ?
+         host_admin_node_id = '', host_admin_name = '',
+         sandbox_port = 0, sandbox_token_enc = '', sandbox_workspace_dir = '', sandbox_ready = 0,
+         updated_at = ?
      WHERE id = ?`,
   ).run(now, deviceId);
   return getBoundDeviceById(db, deviceId);
@@ -534,6 +571,7 @@ export function requestClientHandshake(
   db: DatabaseSync,
   user: DbUserRecord,
   input: UpsertGuestDeviceInput & { targetAdminNodeId?: string },
+  masterKey?: Buffer,
 ): GuestDeviceBinding {
   const targetId = String(input.targetAdminNodeId || '').trim();
   const node = targetId ? getAdminNodeById(db, targetId) : null;
@@ -541,19 +579,38 @@ export function requestClientHandshake(
     throw httpError('目标管理员主机不存在或已被移除，请刷新主机列表后重试', 404);
   }
   const auto = Number(user.auto_approve_handshake) === 1;
+  const prevRow = input.id
+    ? (db
+        .prepare('SELECT host_admin_node_id, sandbox_ready FROM guest_devices WHERE id = ?')
+        .get(String(input.id).trim()) as { host_admin_node_id?: string; sandbox_ready?: number } | undefined)
+    : undefined;
+  const keepSandbox = Boolean(
+    auto && prevRow && prevRow.host_admin_node_id === node.id && Number(prevRow.sandbox_ready) === 1,
+  );
   const device = upsertBoundDevice(
     db,
     user.id,
     { ...input, connected: auto, sshAuthorized: true },
     { isAdmin: false },
   );
-  db.prepare(
-    `UPDATE guest_devices
-     SET host_admin_node_id = ?, host_admin_name = ?, handshake_status = ?,
-         pending_command_json = NULL, updated_at = ?
-     WHERE id = ?`,
-  ).run(node.id, node.nodeName, auto ? 'connected' : 'pending', Date.now(), device.id);
-  return getBoundDeviceById(db, device.id)!;
+  if (keepSandbox) {
+    db.prepare(
+      `UPDATE guest_devices
+       SET host_admin_node_id = ?, host_admin_name = ?, handshake_status = ?,
+           pending_command_json = NULL, updated_at = ?
+       WHERE id = ?`,
+    ).run(node.id, node.nodeName, 'connected', Date.now(), device.id);
+  } else {
+    db.prepare(
+      `UPDATE guest_devices
+       SET host_admin_node_id = ?, host_admin_name = ?, handshake_status = ?,
+           pending_command_json = NULL,
+           sandbox_port = 0, sandbox_token_enc = '', sandbox_workspace_dir = '', sandbox_ready = 0,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(node.id, node.nodeName, auto ? 'connected' : 'pending', Date.now(), device.id);
+  }
+  return getBoundDeviceById(db, device.id, masterKey)!;
 }
 
 export function reviewHandshake(
@@ -571,12 +628,58 @@ export function reviewHandshake(
     throw httpError('仅限目标直连管理员主机审批该握手请求', 403);
   }
   const approve = action === 'approve';
+  if (approve) {
+    db.prepare(
+      `UPDATE guest_devices
+       SET handshake_status = 'connected', connected = 1, ssh_authorized = 1, updated_at = ?
+       WHERE id = ?`,
+    ).run(Date.now(), deviceId);
+  } else {
+    db.prepare(
+      `UPDATE guest_devices
+       SET handshake_status = 'rejected', connected = 0, ssh_authorized = 0,
+           sandbox_port = 0, sandbox_token_enc = '', sandbox_workspace_dir = '', sandbox_ready = 0,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(Date.now(), deviceId);
+  }
+  return getBoundDeviceById(db, deviceId);
+}
+
+export function updateDeviceSandbox(
+  db: DatabaseSync,
+  masterKey: Buffer,
+  deviceId: string,
+  input: {
+    adminNodeId?: string;
+    sandboxPort?: number;
+    sandboxToken?: string;
+    sandboxWorkspaceDir?: string;
+    sandboxReady?: boolean;
+  },
+): GuestDeviceBinding | null {
+  const existing = db
+    .prepare('SELECT * FROM guest_devices WHERE id = ?')
+    .get(deviceId) as unknown as DbGuestDeviceRecord | undefined;
+  if (!existing) return null;
+  const hostId = String(existing.host_admin_node_id || '');
+  if (input.adminNodeId && hostId && hostId !== input.adminNodeId) {
+    throw httpError('仅限直连管理员主机更新该客机的沙箱状态', 403);
+  }
+  const ready = Boolean(input.sandboxReady);
+  const rawPort = Number(input.sandboxPort || 0);
+  const port = ready && Number.isFinite(rawPort) && rawPort >= 1024 && rawPort <= 65535
+    ? Math.floor(rawPort)
+    : 0;
+  const plainToken = ready ? String(input.sandboxToken || '').trim() : '';
+  const tokenEnc = ready && plainToken ? encryptSecret(plainToken, masterKey) : '';
+  const workspaceDir = ready ? String(input.sandboxWorkspaceDir || '').trim() : '';
   db.prepare(
     `UPDATE guest_devices
-     SET handshake_status = ?, connected = ?, ssh_authorized = ?, updated_at = ?
+     SET sandbox_port = ?, sandbox_token_enc = ?, sandbox_workspace_dir = ?, sandbox_ready = ?, updated_at = ?
      WHERE id = ?`,
-  ).run(approve ? 'connected' : 'rejected', approve ? 1 : 0, approve ? 1 : 0, Date.now(), deviceId);
-  return getBoundDeviceById(db, deviceId);
+  ).run(port, tokenEnc, workspaceDir, ready && port > 0 && Boolean(tokenEnc) ? 1 : 0, Date.now(), deviceId);
+  return getBoundDeviceById(db, deviceId, masterKey);
 }
 
 export function issueDeviceCommand(
@@ -624,14 +727,18 @@ export function ackDeviceCommand(
       db.prepare(
         `UPDATE guest_devices
          SET host_admin_node_id = ?, host_admin_name = ?, handshake_status = 'connected',
-             connected = 1, ssh_authorized = 1, pending_command_json = NULL, updated_at = ?
+             connected = 1, ssh_authorized = 1, pending_command_json = NULL,
+             sandbox_port = 0, sandbox_token_enc = '', sandbox_workspace_dir = '', sandbox_ready = 0,
+             updated_at = ?
          WHERE id = ?`,
       ).run(node?.id || pending.targetAdminNodeId || '', node?.nodeName || pending.targetAdminName || '', now, deviceId);
     } else {
       db.prepare(
         `UPDATE guest_devices
          SET host_admin_node_id = '', host_admin_name = '', handshake_status = 'disconnected',
-             connected = 0, ssh_authorized = 0, pending_command_json = NULL, updated_at = ?
+             connected = 0, ssh_authorized = 0, pending_command_json = NULL,
+             sandbox_port = 0, sandbox_token_enc = '', sandbox_workspace_dir = '', sandbox_ready = 0,
+             updated_at = ?
          WHERE id = ?`,
       ).run(now, deviceId);
     }

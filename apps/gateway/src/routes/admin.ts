@@ -31,6 +31,7 @@ import {
   readHostBindingConfig,
   reassignDeviceAccount,
   saveHostBindingConfig,
+  updateDeviceSandbox,
   upsertBoundDevice,
 } from '../devices.js';
 import { hubEvents } from '../events.js';
@@ -95,6 +96,7 @@ function buildAdminUserRow(
     boundDevices,
     deviceCount: boundDevices.length,
     autoApproveHandshake: Number(row.auto_approve_handshake) === 1,
+    allowHostSubscriptions: Number(row.allow_host_subscriptions) === 1,
   };
 }
 
@@ -461,6 +463,12 @@ export function createAdminRouter(
         createdId,
       );
     }
+    if (req.body?.allowHostSubscriptions !== undefined) {
+      db.prepare('UPDATE users SET allow_host_subscriptions = ? WHERE id = ?').run(
+        req.body.allowHostSubscriptions ? 1 : 0,
+        createdId,
+      );
+    }
     if (
       req.body?.modelOverrides &&
       typeof req.body.modelOverrides === 'object'
@@ -572,8 +580,15 @@ export function createAdminRouter(
         id,
       );
     }
+    if (req.body?.allowHostSubscriptions !== undefined) {
+      db.prepare('UPDATE users SET allow_host_subscriptions = ? WHERE id = ?').run(
+        req.body.allowHostSubscriptions ? 1 : 0,
+        id,
+      );
+    }
 
     hubEvents.emitUserUpdated(id);
+    hubEvents.emitDevicesUpdated();
     const updated = db
       .prepare('SELECT * FROM users WHERE id = ?')
       .get(id) as unknown as DbUserRecord;
@@ -650,6 +665,7 @@ export function createAdminRouter(
     }
 
     hubEvents.emitUserUpdated(id);
+    hubEvents.emitDevicesUpdated();
     const updated = db
       .prepare('SELECT * FROM users WHERE id = ?')
       .get(id) as unknown as DbUserRecord;
@@ -710,6 +726,7 @@ export function createAdminRouter(
       id,
     );
     hubEvents.emitUserUpdated(id);
+    hubEvents.emitDevicesUpdated();
     const updated = db
       .prepare('SELECT * FROM users WHERE id = ?')
       .get(id) as unknown as DbUserRecord;
@@ -758,6 +775,7 @@ export function createAdminRouter(
       res.status(404).json({ error: '用户不存在' });
       return;
     }
+    hubEvents.emitDevicesUpdated();
     res.json({ ok: true });
   });
 
@@ -1162,6 +1180,7 @@ export function createAdminRouter(
     if (result.previousUserId) {
       hubEvents.emitUserUpdated(result.previousUserId);
     }
+    hubEvents.emitDevicesUpdated();
     res.json({ ok: true });
   });
 
@@ -1259,6 +1278,29 @@ export function createAdminRouter(
   };
   router.post('/devices/:id/approve', reviewRoute('approve'));
   router.post('/devices/:id/reject', reviewRoute('reject'));
+
+  router.post('/devices/:id/sandbox', (req: Request, res: Response) => {
+    const deviceId = decodeURIComponent(String(req.params.id || '')).trim();
+    try {
+      const dev = updateDeviceSandbox(db, masterKey, deviceId, {
+        adminNodeId: typeof req.body?.adminNodeId === 'string' ? req.body.adminNodeId : undefined,
+        sandboxPort: req.body?.sandboxPort !== undefined ? Number(req.body.sandboxPort) : 0,
+        sandboxToken: typeof req.body?.sandboxToken === 'string' ? req.body.sandboxToken : '',
+        sandboxWorkspaceDir: typeof req.body?.sandboxWorkspaceDir === 'string' ? req.body.sandboxWorkspaceDir : '',
+        sandboxReady: Boolean(req.body?.sandboxReady),
+      });
+      if (!dev) {
+        res.status(404).json({ error: '客机设备不存在' });
+        return;
+      }
+      hubEvents.emitUserUpdated(dev.userId);
+      hubEvents.emitDevicesUpdated();
+      res.json({ ok: true, device: dev });
+    } catch (err) {
+      const code = (err as { statusCode?: number }).statusCode || 400;
+      res.status(code).json({ error: err instanceof Error ? err.message : '更新客机沙箱状态失败' });
+    }
+  });
 
   router.post('/devices/:id/switch-host', (req: Request, res: Response) => {
     const deviceId = decodeURIComponent(String(req.params.id || '')).trim();

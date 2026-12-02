@@ -141,10 +141,12 @@ const required = [
   path.join(runtimeWebDir, 'server.js'),
   path.join(runtimeWebDir, 'admin-mesh.js'),
   path.join(runtimeWebDir, 'api-hub-bridge.js'),
+  path.join(runtimeWebDir, 'guest-sandbox-manager.js'),
   path.join(runtimeWebDir, 'index.html'),
   path.join(runtimeWebDir, 'node_modules', 'ssh2', 'package.json'),
   path.join(runtimeWebDir, 'node_modules', 'ws', 'package.json'),
   path.join(runtimeDir, 'agent', 'guest-env.js'),
+  path.join(runtimeDir, 'agent', 'cloud-hub-agent.js'),
 ];
 for (const file of required) {
   if (!fs.existsSync(file)) {

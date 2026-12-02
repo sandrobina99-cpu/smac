@@ -17,6 +17,19 @@ const guestInstaller = require('./guest-installer');
 const clipboardSync = require('./clipboard-sync');
 const apiHubBridge = require('./api-hub-bridge');
 const adminMesh = require('./admin-mesh');
+const guestSandboxManager = require('./guest-sandbox-manager');
+
+const ADMIN_PUBLIC_ROUTES = new Set([
+  '/api/health',
+  '/api/hub/state',
+  '/api/hub/health',
+  '/api/hub/login',
+  '/api/hub/logout'
+]);
+
+function isAdminLoggedIn() {
+  try { return Boolean(apiHubBridge.readHubState().token); } catch { return false; }
+}
 
 function directOperableError(device) {
   if (!device) return null;
@@ -450,6 +463,7 @@ async function buildState() {
     devices: deviceList,
     connectivity,
     agent: agent.publicState(),
+    guestSandboxes: guestSandboxManager.getPublicSandboxes(),
     hub: apiHubBridge.getPublicHubState(),
     pairing: (() => { try { return guestPackager.ensurePairingConfig(); } catch { return null; } })(),
     peerDiscovery: peerDiscovery.getLastDiscovery(),
@@ -532,7 +546,18 @@ async function handleApi(req, res, url) {
   const route = url.pathname;
 
   if (req.method === 'GET' && route === '/api/health') {
-    sendJson(res, 200, { ok: true, app: 'smac', pid: process.pid, port: PORT });
+    sendJson(res, 200, { ok: true, app: 'smac', pid: process.pid, port: PORT, loggedIn: isAdminLoggedIn() });
+    return;
+  }
+
+  // 强制唯一管理员登录制度：未登录时仅允许健康检查与管理员登录/登出接口
+  if (!ADMIN_PUBLIC_ROUTES.has(route) && !isAdminLoggedIn()) {
+    sendJson(res, 401, {
+      ok: false,
+      code: 'admin_login_required',
+      error: '请先使用唯一管理员账号登录 smac 管理端',
+      output: '请先使用唯一管理员账号登录 smac 管理端'
+    });
     return;
   }
 
@@ -571,6 +596,13 @@ async function handleApi(req, res, url) {
     if (deviceId) {
       const device = remote.listDevices().find(item => item.id === deviceId);
       if (!device) { sendJson(res, 400, { ok: false, output: '远程设备不存在，可能已被删除' }); return; }
+      if (!device.isAdminNode) {
+        sendJson(res, 403, {
+          ok: false,
+          output: '自定义多目录双向同步仅限已互联的管理员主机设备之间使用；客机设备固定使用各自账号的专属隔离根目录（~/smac-guests/<账号名>/）并由客户端自动双向同步。'
+        });
+        return;
+      }
       const denyMsg = directOperableError(device);
       if (denyMsg) { sendJson(res, 403, { ok: false, output: denyMsg }); return; }
       if (device.auth === 'password' && !device.hasPassword) {
@@ -578,7 +610,7 @@ async function handleApi(req, res, url) {
         return;
       }
     } else if (IS_WIN && !hasLegacyMacConfig(readJsonSafe(CONFIG_FILE))) {
-      sendJson(res, 400, { ok: false, output: '请先在「远程设备 · 客机」添加目标设备（支持局域网 / Tailscale / ZeroTier）后再添加同步目录' });
+      sendJson(res, 400, { ok: false, output: '请先选择另一台已登录同一管理员账号的管理员主机设备，再添加双向同步文件夹' });
       return;
     }
     let result;
@@ -1432,6 +1464,37 @@ async function handleApi(req, res, url) {
     return;
   }
 
+  if (req.method === 'POST' && route === '/api/guest-sandbox/open-dir') {
+    const body = await readBody(req);
+    const rawUser = String(body.username || '').trim();
+    const safeUser = rawUser.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '') || '';
+    if (!safeUser) {
+      sendJson(res, 400, { ok: false, error: '缺少客机所属账号名' });
+      return;
+    }
+    const baseDir = path.join(USER_HOME, 'smac-guests');
+    const targetDir = path.resolve(baseDir, safeUser);
+    const rel = path.relative(baseDir, targetDir);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      sendJson(res, 403, { ok: false, error: '非法路径' });
+      return;
+    }
+    try {
+      fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+      if (IS_WIN) {
+        spawn('explorer.exe', [targetDir], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+      } else if (IS_MAC) {
+        spawn('open', [targetDir], { detached: true, stdio: 'ignore' }).unref();
+      } else {
+        spawn('xdg-open', [targetDir], { detached: true, stdio: 'ignore' }).unref();
+      }
+      sendJson(res, 200, { ok: true, dir: targetDir });
+    } catch (error) {
+      sendJson(res, 500, { ok: false, error: String(error && error.message ? error.message : error) });
+    }
+    return;
+  }
+
   if (req.method === 'POST' && route === '/api/agent/stop') {
     await agent.stop();
     sendJson(res, 200, { ok: true, agent: agent.publicState() });
@@ -1476,7 +1539,10 @@ try {
 }
 
 try {
-  if (!remote.attachUpgrade(server, () => PORT, directOperableError)) {
+  const wsGuard = device => !isAdminLoggedIn()
+    ? '请先使用唯一管理员账号登录 smac 管理端'
+    : directOperableError(device);
+  if (!remote.attachUpgrade(server, () => PORT, wsGuard)) {
     console.warn('远程终端组件缺失：请在 web 目录执行 npm install');
   }
 } catch (error) {
@@ -1612,6 +1678,7 @@ function shutdown() {
   const timer = setTimeout(finish, 3500);
   timer.unref();
   try { apiHubBridge.stopAdminMesh(); } catch { }
+  try { guestSandboxManager.stopAll(); } catch { }
   Promise.resolve()
     .then(() => agent.stop())
     .catch(() => { })

@@ -1003,4 +1003,133 @@ describe('Sandrobina API Gateway', () => {
     assert.equal(((await nodesAfter.json()) as { nodes: unknown[] }).nodes.length, 1);
 
   });
+
+  test('guest clientPublicKey handshake, encrypted sandbox credentials, and allowHostSubscriptions toggle', async () => {
+    const loginRes = await fetch(`${gwServer.url}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'new-password-456' }),
+    });
+    const { token: adminToken } = (await loginRes.json()) as { token: string };
+    const adminHeaders = { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' };
+
+    // Create user frank with default allowHostSubscriptions=false
+    const mkFrank = await fetch(`${gwServer.url}/api/admin/users`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        username: 'frank',
+        displayName: 'Frank Zhou',
+        password: 'frank-password',
+        autoApproveHandshake: true,
+      }),
+    });
+    assert.equal(mkFrank.status, 201);
+    const frankUser = ((await mkFrank.json()) as { user: { id: number; allowHostSubscriptions?: boolean } }).user;
+    assert.equal(frankUser.allowHostSubscriptions, false);
+
+    // Frank logs in
+    const frankLogin = await fetch(`${gwServer.url}/api/client/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'frank', password: 'frank-password' }),
+    });
+    assert.equal(frankLogin.status, 200);
+    const frankSession = (await frankLogin.json()) as {
+      token: string;
+      profile: { user: { allowHostSubscriptions?: boolean } };
+    };
+    assert.equal(frankSession.profile.user.allowHostSubscriptions, false);
+    const frankH = { Authorization: `Bearer ${frankSession.token}`, 'Content-Type': 'application/json' };
+
+    // Handshake with clientPublicKey to node-mac-b (still registered from previous test)
+    const testPubKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestClientKey1234567890 frank@laptop';
+    const hsRes = await fetch(`${gwServer.url}/api/client/devices/handshake`, {
+      method: 'POST',
+      headers: frankH,
+      body: JSON.stringify({
+        targetAdminNodeId: 'node-mac-b',
+        id: 'dev-frank-1',
+        deviceName: 'Frank-Laptop',
+        os: 'Windows',
+        clientPublicKey: testPubKey,
+      }),
+    });
+    assert.equal(hsRes.status, 200);
+    const hsDev = ((await hsRes.json()) as {
+      device: { clientPublicKey?: string; sandboxReady?: boolean; allowHostSubscriptions?: boolean };
+    }).device;
+    assert.equal(hsDev.clientPublicKey, testPubKey);
+    assert.equal(hsDev.sandboxReady, false);
+    assert.equal(hsDev.allowHostSubscriptions, false);
+
+    // Wrong host cannot publish sandbox credentials
+    const badSandbox = await fetch(`${gwServer.url}/api/admin/devices/dev-frank-1/sandbox`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        adminNodeId: 'node-other',
+        sandboxPort: 18801,
+        sandboxToken: 'tok_secret_123',
+        sandboxWorkspaceDir: '~/smac-guests/frank',
+        sandboxReady: true,
+      }),
+    });
+    assert.equal(badSandbox.status, 403);
+
+    // Direct host publishes sandbox credentials (encrypted in DB, returned decrypted to owning client)
+    const okSandbox = await fetch(`${gwServer.url}/api/admin/devices/dev-frank-1/sandbox`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        adminNodeId: 'node-mac-b',
+        sandboxPort: 18801,
+        sandboxToken: 'tok_secret_123',
+        sandboxWorkspaceDir: '~/smac-guests/frank',
+        sandboxReady: true,
+      }),
+    });
+    assert.equal(okSandbox.status, 200);
+
+    // Client profile includes decrypted sandboxToken & port
+    const meRes = await fetch(`${gwServer.url}/api/client/me`, { headers: frankH });
+    const meJson = (await meRes.json()) as {
+      boundDevices: Array<{
+        id: string;
+        sandboxPort?: number;
+        sandboxToken?: string;
+        sandboxWorkspaceDir?: string;
+        sandboxReady?: boolean;
+      }>;
+    };
+    const dev = meJson.boundDevices.find((d) => d.id === 'dev-frank-1');
+    assert.equal(dev?.sandboxReady, true);
+    assert.equal(dev?.sandboxPort, 18801);
+    assert.equal(dev?.sandboxToken, 'tok_secret_123');
+    assert.equal(dev?.sandboxWorkspaceDir, '~/smac-guests/frank');
+
+    // Admin toggles allowHostSubscriptions -> true
+    const patchRes = await fetch(`${gwServer.url}/api/admin/users/${frankUser.id}`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: JSON.stringify({ allowHostSubscriptions: true }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patched = (await patchRes.json()) as { user: { allowHostSubscriptions?: boolean } };
+    assert.equal(patched.user.allowHostSubscriptions, true);
+
+    // Disconnecting clears sandbox credentials cleanly
+    const discRes = await fetch(`${gwServer.url}/api/client/devices/dev-frank-1/disconnect`, {
+      method: 'POST',
+      headers: frankH,
+    });
+    assert.equal(discRes.status, 200);
+    const meAfterDisc = (await (await fetch(`${gwServer.url}/api/client/me`, { headers: frankH })).json()) as {
+      boundDevices: Array<{ id: string; sandboxPort?: number; sandboxToken?: string; sandboxReady?: boolean }>;
+    };
+    const devDisc = meAfterDisc.boundDevices.find((d) => d.id === 'dev-frank-1');
+    assert.equal(devDisc?.sandboxReady, false);
+    assert.equal(devDisc?.sandboxPort, 0);
+    assert.equal(devDisc?.sandboxToken, undefined);
+  });
 });

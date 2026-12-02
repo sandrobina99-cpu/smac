@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -39,9 +40,14 @@ export interface GuestLocalStatus {
   zerotierIp: string;
   sshAuthorized: boolean;
   authorizedAdminNodeId: string;
+  clientPublicKey: string;
+  workspaceDir: string;
 }
 
 const GUEST_DATA_DIR = path.join(os.homedir(), '.smac-guest');
+const CLIENT_SSH_KEY_FILE = path.join(GUEST_DATA_DIR, 'smac_client_ed25519');
+const CLIENT_SSH_PUB_FILE = `${CLIENT_SSH_KEY_FILE}.pub`;
+const FIXED_WORKSPACE_DIR = path.join(os.homedir(), 'smac-workspace');
 const DEVICE_ID_FILE = path.join(GUEST_DATA_DIR, 'device-id');
 const HOST_PROFILE_FILE = path.join(GUEST_DATA_DIR, 'host-profile.json');
 const WIN_ADMIN_AUTH_KEYS = 'C:\\ProgramData\\ssh\\administrators_authorized_keys';
@@ -232,6 +238,76 @@ function replaceManagedHostKeyInFile(filePath: string, keyLine: string | null, e
   }
 }
 
+function resolveSshKeygenBinary(): string {
+  if (process.platform === 'win32') {
+    const sys = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'OpenSSH', 'ssh-keygen.exe');
+    if (fs.existsSync(sys)) return sys;
+    return 'ssh-keygen.exe';
+  }
+  if (fs.existsSync('/usr/bin/ssh-keygen')) return '/usr/bin/ssh-keygen';
+  return 'ssh-keygen';
+}
+
+export function getFixedWorkspaceDir(): string {
+  try {
+    fs.mkdirSync(FIXED_WORKSPACE_DIR, { recursive: true });
+  } catch {
+    // ignore mkdir error
+  }
+  return FIXED_WORKSPACE_DIR;
+}
+
+export function ensureClientSshKeyPair(): {
+  keyPath: string;
+  pubPath: string;
+  publicKey: string;
+} {
+  fs.mkdirSync(GUEST_DATA_DIR, { recursive: true, mode: 0o700 });
+  if (fs.existsSync(CLIENT_SSH_KEY_FILE) && fs.existsSync(CLIENT_SSH_PUB_FILE)) {
+    const existingPub = fs.readFileSync(CLIENT_SSH_PUB_FILE, 'utf8').split(/\r?\n/)[0].trim();
+    if (extractKeyCore(existingPub)) {
+      if (process.platform !== 'win32') {
+        try { fs.chmodSync(CLIENT_SSH_KEY_FILE, 0o600); } catch { /* ignore */ }
+      }
+      return {
+        keyPath: CLIENT_SSH_KEY_FILE,
+        pubPath: CLIENT_SSH_PUB_FILE,
+        publicKey: existingPub,
+      };
+    }
+  }
+  try {
+    if (fs.existsSync(CLIENT_SSH_KEY_FILE)) fs.unlinkSync(CLIENT_SSH_KEY_FILE);
+    if (fs.existsSync(CLIENT_SSH_PUB_FILE)) fs.unlinkSync(CLIENT_SSH_PUB_FILE);
+  } catch {
+    // ignore cleanup
+  }
+  const keygen = resolveSshKeygenBinary();
+  const comment = `smac-client-${os.hostname().replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+  const res = spawnSync(
+    keygen,
+    ['-t', 'ed25519', '-N', '', '-C', comment, '-f', CLIENT_SSH_KEY_FILE],
+    { encoding: 'utf8', windowsHide: true, timeout: 15000 },
+  );
+  if (res.status !== 0 || !fs.existsSync(CLIENT_SSH_PUB_FILE)) {
+    throw new Error(`无法生成客户端 SSH 密钥对 (${res.stderr || res.error?.message || 'ssh-keygen 不可用'})`);
+  }
+  if (process.platform !== 'win32') {
+    try {
+      fs.chmodSync(CLIENT_SSH_KEY_FILE, 0o600);
+      fs.chmodSync(CLIENT_SSH_PUB_FILE, 0o644);
+    } catch {
+      // ignore
+    }
+  }
+  const publicKey = fs.readFileSync(CLIENT_SSH_PUB_FILE, 'utf8').split(/\r?\n/)[0].trim();
+  return {
+    keyPath: CLIENT_SSH_KEY_FILE,
+    pubPath: CLIENT_SSH_PUB_FILE,
+    publicKey,
+  };
+}
+
 export function getGuestLocalStatus(hostPublicKey?: string): GuestLocalStatus {
   const deviceId = getOrCreateDeviceId();
   const hostname = os.hostname().replace(/\.local$/i, '');
@@ -244,6 +320,13 @@ export function getGuestLocalStatus(hostPublicKey?: string): GuestLocalStatus {
   }
   const authorizedAdminNodeId = parseAuthorizedAdminNodeId();
   const sshAuthorized = Boolean(authorizedAdminNodeId) || (hostPublicKey ? hasPublicKeyInstalled(hostPublicKey) : false);
+  let clientPublicKey = '';
+  try {
+    clientPublicKey = ensureClientSshKeyPair().publicKey;
+  } catch {
+    clientPublicKey = '';
+  }
+  const workspaceDir = getFixedWorkspaceDir();
   return {
     deviceId,
     deviceName: hostname,
@@ -256,6 +339,8 @@ export function getGuestLocalStatus(hostPublicKey?: string): GuestLocalStatus {
     zerotierIp: ips.zerotierIp,
     sshAuthorized,
     authorizedAdminNodeId,
+    clientPublicKey,
+    workspaceDir,
   };
 }
 
@@ -280,6 +365,7 @@ export function connectLocalToAdminNode(
     targetAdminNodeId: string;
     connected: boolean;
     sshAuthorized: boolean;
+    clientPublicKey: string;
   };
 } {
   const nodeId = String(adminNode?.id || '').trim();
@@ -340,6 +426,7 @@ export function connectLocalToAdminNode(
       targetAdminNodeId: nodeId,
       connected: true,
       sshAuthorized: true,
+      clientPublicKey: status.clientPublicKey,
     },
   };
 }

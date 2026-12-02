@@ -98,6 +98,7 @@
   }
 
   const BACKEND_LABELS = {
+    'smac-hub': '云端分发 API · Agent',
     dsh: 'DeepSeek Harness',
     hermes: 'Hermes Agent',
     codex: 'Codex CLI',
@@ -113,6 +114,7 @@
   }
 
   function backendShort(value) {
+    if (value === 'smac-hub') { return '云端 API'; }
     if (value === 'dsh') { return 'DeepSeek'; }
     if (value === 'codex') { return 'Codex'; }
     if (value === 'claude') { return 'Claude'; }
@@ -2067,7 +2069,11 @@
     const current = info || state.info || {};
     const stateEl = $('#hermesState');
     if (stateEl) {
-      if (state.backend === 'dsh') {
+      if (state.backend === 'smac-hub') {
+        const ready = Boolean(current['smac-hub']) && !current.authError;
+        stateEl.textContent = ready ? '云端分发 API 已就绪' : '云端分发 API 待配置';
+        stateEl.style.color = ready ? 'var(--green)' : 'var(--red)';
+      } else if (state.backend === 'dsh') {
         const ready = Boolean(current.dsh);
         stateEl.textContent = ready ? 'DeepSeek Harness 已就绪' : '未找到 DeepSeek Harness';
         stateEl.style.color = ready ? 'var(--green)' : 'var(--red)';
@@ -2108,7 +2114,9 @@
     }
     const safety = $('#safetyNote');
     if (safety) {
-      if (state.backend === 'dsh') {
+      if (state.backend === 'smac-hub') {
+        safety.textContent = '客机专属隔离沙箱：默认绑定当前账号的云端分发 API 额度与模型权限，所有文件读写与检索严格锁定在专属根目录（' + (current.guestWorkspaceLabel || '~/smac-guests/') + '）内，不可越权访问主机任何其他文件。';
+      } else if (state.backend === 'dsh') {
         safety.textContent = 'Agent 在客机后台无头静默运行 DeepSeek Harness 内置 dsh 引擎，直接复用客机桌面端已登录的账号订阅与模型配置，不弹窗、不抢占焦点；仅允许在所选同步目录内读写文件。';
       } else if (state.backend === 'codex') {
         safety.textContent = 'Agent 运行在客机上，自动读取客机 Codex 本地登录（~/.codex/auth.json）与 Hermes 的 ChatGPT 登录，并在上方提供商列表标明账号类型（free / plus / pro）及实时模型目录；切换账号后点「刷新模型」即可同步。';
@@ -2130,7 +2138,8 @@
 
   function populateBackends(info, saved) {
     const backends = info.backends || {};
-    const items = [
+    const allItems = [
+      { id: 'smac-hub', label: '云端分发 API · Agent', ok: Boolean(backends['smac-hub']) },
       { id: 'dsh', label: 'DeepSeek Harness', ok: Boolean(backends.dsh) },
       { id: 'hermes', label: 'Hermes Agent', ok: Boolean(backends.hermes) },
       { id: 'codex', label: 'Codex CLI', ok: Boolean(backends.codex) },
@@ -2140,15 +2149,23 @@
       { id: 'qoder', label: 'Qoder CLI（CN / 国际版）', ok: Boolean(backends.qoder) },
       { id: 'opencode', label: 'OpenCode CLI', ok: Boolean(backends.opencode) }
     ];
+    const allowedSet = Array.isArray(info.allowedBackends) && info.allowedBackends.length
+      ? new Set(info.allowedBackends)
+      : null;
+    const items = allItems.filter(item => {
+      if (allowedSet) return allowedSet.has(item.id);
+      return item.id !== 'smac-hub' || Boolean(backends['smac-hub']);
+    });
     backendSelect.replaceChildren();
     items.forEach(item => {
       const option = document.createElement('option');
       option.value = item.id;
-      option.textContent = item.label + (item.ok ? '' : '（未安装）');
+      option.textContent = item.label + (item.ok ? '' : (item.id === 'smac-hub' ? '（未绑定）' : '（未安装）'));
       backendSelect.append(option);
     });
-    const preferred = info.backend || (saved && saved.backend) || 'hermes';
-    state.backend = items.some(item => item.id === preferred) ? preferred : 'hermes';
+    const fallback = info.guestMode ? 'smac-hub' : 'hermes';
+    const preferred = info.backend || (saved && saved.backend) || fallback;
+    state.backend = items.some(item => item.id === preferred) ? preferred : (items[0] ? items[0].id : fallback);
     backendSelect.value = state.backend;
     updateBackendChrome(info);
   }
@@ -2186,12 +2203,17 @@
     applyWorkdir(savedWorkdir);
 
     const note = $('#rootNote');
+    rootSelect.disabled = Boolean(info.guestMode);
     if (!roots.length) {
       note.hidden = false;
       note.textContent = '没有可用的同步目录。请回到 smac 控制台选择目录后重新启动 Agent。';
     } else if (Array.isArray(info.problems) && info.problems.length) {
       note.hidden = false;
       note.textContent = info.problems.join('；');
+    } else if (info.guestMode) {
+      note.hidden = false;
+      note.textContent = '固定隔离根目录 · 仅限在此工作区内读写（与本机 ~/smac-workspace 自动双向同步）'
+        + (info.allowHostSubscriptions ? ' · 管理员已开启主机订阅复用' : ' · 默认绑定云端分发 API');
     } else {
       note.hidden = true;
     }

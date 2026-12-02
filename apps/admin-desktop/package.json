@@ -1,9 +1,9 @@
 {
   "name": "@sandrobina/admin-desktop",
-  "version": "2.0.2",
+  "version": "2.1.0",
   "private": true,
   "author": "sandrobina99-cpu",
-  "description": "smac 管理端 — 文件中枢、全局网络拓扑、远程 Agent 与 API 分发一体化控制台",
+  "description": "smac 管理端 — 管理员登录制度、主机多目录同步、全局网络拓扑、客机沙箱隔离与 API 分发控制台",
   "main": "dist-electron/main.cjs",
   "scripts": {
     "dev:renderer": "vite",

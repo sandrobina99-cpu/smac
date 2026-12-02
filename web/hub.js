@@ -100,9 +100,14 @@
   }
 
   function renderAuthVisibility() {
+    const gate = $('#adminAuthGate');
     const loginCard = $('#hubLoginCard');
     const dash = $('#hubDash');
     const adminPill = $('#hubAdminPill');
+    const topChip = $('#chipAdminAccount');
+    const topName = $('#topAdminUserText');
+    document.body.classList.toggle('auth-locked', !HS.loggedIn);
+    if (gate) gate.hidden = HS.loggedIn;
     if (loginCard) loginCard.hidden = HS.loggedIn;
     if (dash) dash.hidden = !HS.loggedIn;
     if (adminPill) {
@@ -110,10 +115,17 @@
       const nameEl = $('#hubAdminName');
       if (nameEl) nameEl.textContent = (HS.adminUsername || 'admin') + ' · 唯一超级管理员';
     }
+    if (topChip) topChip.hidden = !HS.loggedIn;
+    if (topName) topName.textContent = '★ ' + (HS.adminUsername || 'admin');
     const urlInput = $('#hubGatewayUrl');
     if (urlInput && !urlInput.value) urlInput.value = HS.serverUrl;
+    const gateUrlInput = $('#gateGatewayUrl');
+    if (gateUrlInput && !gateUrlInput.value) gateUrlInput.value = HS.serverUrl;
     const urlLabel = $('#hubActiveGatewayText');
     if (urlLabel) urlLabel.textContent = HS.serverUrl;
+    if (typeof window.onSmacAuthChange === 'function') {
+      try { window.onSmacAuthChange(HS.loggedIn); } catch { }
+    }
   }
 
   async function loadHubState() {
@@ -123,6 +135,7 @@
       HS.loggedIn = Boolean(st.loggedIn);
       HS.adminUsername = st.adminUsername || '';
       if ($('#hubGatewayUrl')) $('#hubGatewayUrl').value = HS.serverUrl;
+      if ($('#gateGatewayUrl')) $('#gateGatewayUrl').value = HS.serverUrl;
       renderAuthVisibility();
       if (HS.loggedIn) {
         await refreshDashboard();
@@ -132,17 +145,24 @@
     } catch { }
   }
 
-  async function checkHealthQuiet() {
-    const el = $('#hubHealthBadge');
-    if (!el) return;
-    const url = ($('#hubGatewayUrl') && $('#hubGatewayUrl').value.trim()) || HS.serverUrl;
+  async function checkHealthQuiet(customUrl) {
+    const badges = [$('#hubHealthBadge'), $('#gateHealthBadge')].filter(Boolean);
+    if (!badges.length) return;
+    const url = customUrl
+      || ($('#gateGatewayUrl') && !$('#adminAuthGate')?.hidden && $('#gateGatewayUrl').value.trim())
+      || ($('#hubGatewayUrl') && $('#hubGatewayUrl').value.trim())
+      || HS.serverUrl;
     try {
       const r = await api('/api/hub/health?url=' + encodeURIComponent(url));
-      el.dataset.state = r.ok ? 'ok' : 'off';
-      el.textContent = r.ok ? '网关在线' : '网关不可达';
+      for (const el of badges) {
+        el.dataset.state = r.ok ? 'ok' : 'off';
+        el.textContent = r.ok ? '网关在线' : '网关不可达';
+      }
     } catch {
-      el.dataset.state = 'off';
-      el.textContent = '网关不可达';
+      for (const el of badges) {
+        el.dataset.state = 'off';
+        el.textContent = '网关不可达';
+      }
     }
   }
 
@@ -263,6 +283,9 @@
               '<span class="badge" data-state="' + (u.enabled ? 'ok' : 'bad') + '">' + (u.enabled ? '已启用' : '已禁用') + '</span>' +
               '<span class="hub-dev-count-pill">绑定客机 ' + bound.length + ' 台</span>' +
               (u.autoApproveHandshake ? '<span class="hub-trust-pill" title="该账号下的客户端向管理员主机握手时免审自动通过">免审直连</span>' : '') +
+              (u.allowHostSubscriptions
+                ? '<span class="hub-host-sub-pill on" title="已允许该账号客机 Agent 复用主机本地 CLI 订阅">允许主机订阅</span>'
+                : '<span class="hub-host-sub-pill" title="客机 Agent 默认且仅绑定该账号的云端分发 API 额度与模型权限">仅云端 API</span>') +
             '</div>' +
             (u.notes ? '<div class="hub-user-note">' + esc(u.notes) + '</div>' : '') +
           '</div>' +
@@ -384,6 +407,7 @@
     $('#huLimit').value = String(user ? user.weeklyTokenLimit : (HS.settings ? HS.settings.defaultWeeklyTokenLimit : 1000000));
     $('#huNotes').value = user ? (user.notes || '') : '';
     if ($('#huAutoApprove')) $('#huAutoApprove').checked = Boolean(user && user.autoApproveHandshake);
+    if ($('#huAllowHostSubs')) $('#huAllowHostSubs').checked = Boolean(user && user.allowHostSubscriptions);
     $('#huError').hidden = true;
     $('#hubUserModal').hidden = false;
     document.body.classList.add('modal-open');
@@ -398,13 +422,31 @@
     const weeklyTokenLimit = Number($('#huLimit').value);
     const notes = $('#huNotes').value.trim();
     const autoApproveHandshake = Boolean($('#huAutoApprove') && $('#huAutoApprove').checked);
+    const allowHostSubscriptions = Boolean($('#huAllowHostSubs') && $('#huAllowHostSubs').checked);
 
     try {
       if (HS.editingUserId) {
-        await reqJson('PATCH', '/api/hub/admin/users/' + HS.editingUserId, { username, displayName, weeklyTokenLimit, notes, autoApproveHandshake });
+        await reqJson('PATCH', '/api/hub/admin/users/' + HS.editingUserId, {
+          username,
+          displayName,
+          weeklyTokenLimit,
+          notes,
+          autoApproveHandshake,
+          allowHostSubscriptions
+        });
         notify('账号已更新', 'ok');
       } else {
-        const res = await reqJson('POST', '/api/hub/admin/users', { username, displayName, password, weeklyTokenLimit, notes, enabled: true, autoApproveHandshake, modelAccessMode: 'all_except_denied' });
+        const res = await reqJson('POST', '/api/hub/admin/users', {
+          username,
+          displayName,
+          password,
+          weeklyTokenLimit,
+          notes,
+          enabled: true,
+          autoApproveHandshake,
+          allowHostSubscriptions,
+          modelAccessMode: 'all_except_denied'
+        });
         notify('账号已创建并生成专属 API Key：' + (res.user && res.user.apiKeyPrefix || ''), 'ok', 4500);
       }
       if (typeof window.closeModal === 'function') window.closeModal('hubUserModal');
@@ -525,51 +567,83 @@
     if (HS.initialized) return;
     HS.initialized = true;
 
+    const doAdminLogin = async ({ serverUrl, username, password, errBox, btn, passInput, idleText }) => {
+      if (errBox) errBox.hidden = true;
+      if (btn) { btn.disabled = true; btn.textContent = '登录中…'; }
+      try {
+        const res = await reqJson('POST', '/api/hub/login', { serverUrl, username, password });
+        HS.loggedIn = true;
+        HS.serverUrl = res.serverUrl || serverUrl;
+        HS.adminUsername = (res.admin && res.admin.username) || username;
+        if (passInput) passInput.value = '';
+        if ($('#hubGatewayUrl')) $('#hubGatewayUrl').value = HS.serverUrl;
+        if ($('#gateGatewayUrl')) $('#gateGatewayUrl').value = HS.serverUrl;
+        renderAuthVisibility();
+        notify('唯一管理员登录成功，已自动同步主机互联、客机沙箱与账号列表', 'ok', 3600);
+        await refreshDashboard();
+        if (window.SmacRemote) window.SmacRemote.loadDevices();
+      } catch (err) {
+        if (errBox) {
+          errBox.textContent = err.message;
+          errBox.hidden = false;
+        }
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = idleText; }
+      }
+    };
+
+    const gateForm = $('#gateLoginForm');
+    if (gateForm) {
+      gateForm.addEventListener('submit', e => {
+        e.preventDefault();
+        doAdminLogin({
+          serverUrl: $('#gateGatewayUrl').value.trim(),
+          username: $('#gateAdminUser').value.trim(),
+          password: $('#gateAdminPass').value,
+          errBox: $('#gateLoginError'),
+          btn: $('#btnGateLogin'),
+          passInput: $('#gateAdminPass'),
+          idleText: '登录管理端控制台'
+        });
+      });
+    }
+
     const form = $('#hubLoginForm');
     if (form) {
-      form.addEventListener('submit', async e => {
+      form.addEventListener('submit', e => {
         e.preventDefault();
-        const errBox = $('#hubLoginError');
-        if (errBox) errBox.hidden = true;
-        const serverUrl = $('#hubGatewayUrl').value.trim();
-        const username = $('#hubAdminUserInput').value.trim();
-        const password = $('#hubAdminPassInput').value;
-        const btn = $('#btnHubLogin');
-        btn.disabled = true;
-        btn.textContent = '登录中…';
-        try {
-          const res = await reqJson('POST', '/api/hub/login', { serverUrl, username, password });
-          HS.loggedIn = true;
-          HS.serverUrl = res.serverUrl || serverUrl;
-          HS.adminUsername = (res.admin && res.admin.username) || username;
-          $('#hubAdminPassInput').value = '';
-          renderAuthVisibility();
-          notify('唯一管理员登录成功，已自动同步主机配对配置与账号客机列表', 'ok', 3600);
-          await refreshDashboard();
-          if (window.SmacRemote) window.SmacRemote.loadDevices();
-        } catch (err) {
-          if (errBox) {
-            errBox.textContent = err.message;
-            errBox.hidden = false;
-          }
-        } finally {
-          btn.disabled = false;
-          btn.textContent = '登录唯一管理员控制台';
-        }
+        doAdminLogin({
+          serverUrl: $('#hubGatewayUrl').value.trim(),
+          username: $('#hubAdminUserInput').value.trim(),
+          password: $('#hubAdminPassInput').value,
+          errBox: $('#hubLoginError'),
+          btn: $('#btnHubLogin'),
+          passInput: $('#hubAdminPassInput'),
+          idleText: '登录唯一管理员控制台'
+        });
       });
     }
 
     if ($('#hubGatewayUrl')) {
-      $('#hubGatewayUrl').addEventListener('change', checkHealthQuiet);
+      $('#hubGatewayUrl').addEventListener('change', () => checkHealthQuiet($('#hubGatewayUrl').value.trim()));
+    }
+    if ($('#gateGatewayUrl')) {
+      $('#gateGatewayUrl').addEventListener('change', () => checkHealthQuiet($('#gateGatewayUrl').value.trim()));
     }
 
+    const doLogout = async () => {
+      await reqJson('POST', '/api/hub/logout', {}).catch(() => {});
+      HS.loggedIn = false;
+      renderAuthVisibility();
+      checkHealthQuiet();
+      notify('已退出管理员会话，本机互联与客机沙箱已暂停', 'info');
+    };
+
     if ($('#btnHubLogout')) {
-      $('#btnHubLogout').addEventListener('click', async () => {
-        await reqJson('POST', '/api/hub/logout', {}).catch(() => {});
-        HS.loggedIn = false;
-        renderAuthVisibility();
-        notify('已退出管理员会话', 'info');
-      });
+      $('#btnHubLogout').addEventListener('click', doLogout);
+    }
+    if ($('#btnTopAdminLogout')) {
+      $('#btnTopAdminLogout').addEventListener('click', doLogout);
     }
 
     if ($('#btnHubRefresh')) {
@@ -783,9 +857,19 @@
     loadHubState();
   }
 
+  function handleUnauthorized() {
+    if (!HS.loggedIn) return;
+    HS.loggedIn = false;
+    renderAuthVisibility();
+    checkHealthQuiet();
+  }
+
   window.SmacHub = {
     init: wire,
     activate,
+    loadHubState,
+    isLoggedIn: () => HS.loggedIn,
+    handleUnauthorized,
     openBindDeviceModal,
     refreshDashboard
   };

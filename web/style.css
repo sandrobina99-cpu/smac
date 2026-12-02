@@ -2998,6 +2998,170 @@ body.term-open { overflow: hidden; }
   color: #9bf3d3;
   border: 1px solid rgba(63, 216, 164, 0.32);
 }
+
+.hub-host-sub-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(148, 163, 184, 0.12);
+  color: #cbd5e1;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+}
+.hub-host-sub-pill.on {
+  background: rgba(251, 191, 36, 0.14);
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.38);
+}
+
+/* ---------- 唯一管理员强制登录门禁 ---------- */
+body.auth-locked .topbar,
+body.auth-locked main.wrap,
+body.auth-locked .foot,
+body.auth-locked #termDock {
+  display: none !important;
+}
+
+.admin-auth-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: radial-gradient(circle at 20% 15%, rgba(56, 189, 248, 0.12), transparent 46%),
+              radial-gradient(circle at 80% 85%, rgba(139, 92, 246, 0.14), transparent 50%),
+              rgba(7, 11, 20, 0.88);
+  backdrop-filter: blur(22px);
+}
+.admin-auth-gate[hidden] {
+  display: none !important;
+}
+.auth-gate-card {
+  width: 100%;
+  max-width: 480px;
+  padding: 28px;
+  border-radius: 22px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: linear-gradient(160deg, rgba(18, 26, 44, 0.92), rgba(11, 16, 29, 0.95));
+  box-shadow: 0 32px 80px -24px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+.auth-gate-brand {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  margin-bottom: 18px;
+}
+.auth-gate-brand .logo {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  border-radius: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(135deg, #38bdf8, #818cf8);
+  color: #06101e;
+}
+.auth-gate-brand .logo svg {
+  width: 22px;
+  height: 22px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 2.2;
+}
+.auth-gate-eyebrow {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: #7dd3fc;
+}
+.auth-gate-brand h1 {
+  margin: 4px 0 6px;
+  font-size: 21px;
+  font-weight: 680;
+}
+.auth-gate-brand p {
+  margin: 0;
+  font-size: 12.2px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.auth-gate-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.chip-admin-user {
+  border-color: rgba(251, 191, 36, 0.34);
+  background: linear-gradient(135deg, rgba(251, 191, 36, 0.12), rgba(56, 189, 248, 0.08));
+}
+.chip-admin-user .chip-value {
+  color: #fef3c7;
+  font-weight: 620;
+}
+.chip-inline-btn {
+  margin-left: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e2e8f0;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.chip-inline-btn:hover {
+  background: rgba(255, 112, 136, 0.18);
+  border-color: rgba(255, 112, 136, 0.42);
+  color: #fecdd3;
+}
+
+.guest-sandbox-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(110, 231, 207, 0.25);
+  background: linear-gradient(145deg, rgba(16, 185, 129, 0.08), rgba(56, 189, 248, 0.05));
+  font-size: 11.8px;
+}
+.guest-sandbox-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.guest-sandbox-head b {
+  color: #9bf3d3;
+  font-weight: 640;
+}
+.guest-sandbox-path {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  color: var(--muted);
+}
+.guest-sandbox-path code {
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.35);
+  color: #e2e8f0;
+  font-size: 11px;
+}
+}
 .hub-bound-chip .chip-host {
   padding: 1px 6px;
   border-radius: 6px;

@@ -142,6 +142,7 @@ export class ClientApiClient {
     zerotierNetworkId?: string;
     connected?: boolean;
     sshAuthorized?: boolean;
+    clientPublicKey?: string;
   }) {
     return this.request<{
       ok: boolean;
@@ -167,6 +168,7 @@ export class ClientApiClient {
     zerotierNetworkId?: string;
     targetAdminNodeId: string;
     sshAuthorized?: boolean;
+    clientPublicKey?: string;
   }) {
     return this.request<{
       ok: boolean;

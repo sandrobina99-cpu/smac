@@ -109,7 +109,7 @@ export function buildClientProfile(
     createdAt: Number(r.created_at),
   }));
 
-  const boundDevices = listBoundDevicesForUser(db, user);
+  const boundDevices = listBoundDevicesForUser(db, user, masterKey);
   const hostBinding = user.enabled === 1 ? readHostBindingConfig(db, masterKey) : null;
 
   return {
@@ -121,6 +121,7 @@ export function buildClientProfile(
       modelAccessMode: user.model_access_mode,
       createdAt: Number(user.created_at),
       autoApproveHandshake: Number(user.auto_approve_handshake) === 1,
+      allowHostSubscriptions: Number(user.allow_host_subscriptions) === 1,
     },
     api: {
       baseUrl: resolvePublicBaseUrl(db, req),
@@ -300,7 +301,7 @@ export function createClientRouter(
 
   // --- Guest Device Self-Binding under Logged-in Account (1 Account -> N Devices) ---
   router.get('/devices', (req: ClientRequest, res: Response) => {
-    res.json({ devices: listBoundDevicesForUser(db, req.clientUser!) });
+    res.json({ devices: listBoundDevicesForUser(db, req.clientUser!, masterKey) });
   });
 
   router.post('/devices/register', (req: ClientRequest, res: Response) => {
@@ -323,16 +324,18 @@ export function createClientRouter(
           zerotierNetworkId: typeof req.body?.zerotierNetworkId === 'string' ? req.body.zerotierNetworkId : undefined,
           connected: req.body?.connected !== false,
           sshAuthorized: req.body?.sshAuthorized !== undefined ? Boolean(req.body.sshAuthorized) : true,
+          clientPublicKey: typeof req.body?.clientPublicKey === 'string' ? req.body.clientPublicKey : undefined,
           env: req.body?.env && typeof req.body.env === 'object' ? (req.body.env as Record<string, unknown>) : undefined,
         },
         { isAdmin: false },
       );
       hubEvents.emitUserUpdated(user.id);
+      hubEvents.emitDevicesUpdated();
       res.json({
         ok: true,
         device,
         hostBinding: readHostBindingConfig(db, masterKey),
-        devices: listBoundDevicesForUser(db, user),
+        devices: listBoundDevicesForUser(db, user, masterKey),
       });
     } catch (err) {
       const code = (err as { statusCode?: number }).statusCode || 400;
@@ -353,10 +356,11 @@ export function createClientRouter(
       return;
     }
     hubEvents.emitUserUpdated(user.id);
+    hubEvents.emitDevicesUpdated();
     res.json({
       ok: true,
       device: updated,
-      devices: listBoundDevicesForUser(db, user),
+      devices: listBoundDevicesForUser(db, user, masterKey),
     });
   });
 
@@ -373,7 +377,8 @@ export function createClientRouter(
       return;
     }
     hubEvents.emitUserUpdated(user.id);
-    res.json({ ok: true, devices: listBoundDevicesForUser(db, user) });
+    hubEvents.emitDevicesUpdated();
+    res.json({ ok: true, devices: listBoundDevicesForUser(db, user, masterKey) });
   });
 
 
@@ -381,24 +386,30 @@ export function createClientRouter(
     const user = req.clientUser!;
     const b = (req.body || {}) as Record<string, unknown>;
     try {
-      const device = requestClientHandshake(db, user, {
-        targetAdminNodeId: typeof b.targetAdminNodeId === 'string' ? b.targetAdminNodeId : undefined,
-        id: typeof b.id === 'string' ? b.id : typeof b.deviceId === 'string' ? b.deviceId : undefined,
-        deviceName: typeof b.deviceName === 'string' ? b.deviceName : undefined,
-        hostname: typeof b.hostname === 'string' ? b.hostname : undefined,
-        os: typeof b.os === 'string' ? b.os : undefined,
-        sshUser: typeof b.sshUser === 'string' ? b.sshUser : undefined,
-        sshPort: b.sshPort !== undefined ? Number(b.sshPort) : undefined,
-        primaryIp: typeof b.primaryIp === 'string' ? b.primaryIp : undefined,
-        fallbackIp: typeof b.fallbackIp === 'string' ? b.fallbackIp : undefined,
-        zerotierIp: typeof b.zerotierIp === 'string' ? b.zerotierIp : undefined,
-        zerotierNodeId: typeof b.zerotierNodeId === 'string' ? b.zerotierNodeId : undefined,
-        zerotierNetworkId: typeof b.zerotierNetworkId === 'string' ? b.zerotierNetworkId : undefined,
-        env: b.env && typeof b.env === 'object' ? (b.env as Record<string, unknown>) : undefined,
-      });
+      const device = requestClientHandshake(
+        db,
+        user,
+        {
+          targetAdminNodeId: typeof b.targetAdminNodeId === 'string' ? b.targetAdminNodeId : undefined,
+          id: typeof b.id === 'string' ? b.id : typeof b.deviceId === 'string' ? b.deviceId : undefined,
+          deviceName: typeof b.deviceName === 'string' ? b.deviceName : undefined,
+          hostname: typeof b.hostname === 'string' ? b.hostname : undefined,
+          os: typeof b.os === 'string' ? b.os : undefined,
+          sshUser: typeof b.sshUser === 'string' ? b.sshUser : undefined,
+          sshPort: b.sshPort !== undefined ? Number(b.sshPort) : undefined,
+          primaryIp: typeof b.primaryIp === 'string' ? b.primaryIp : undefined,
+          fallbackIp: typeof b.fallbackIp === 'string' ? b.fallbackIp : undefined,
+          zerotierIp: typeof b.zerotierIp === 'string' ? b.zerotierIp : undefined,
+          zerotierNodeId: typeof b.zerotierNodeId === 'string' ? b.zerotierNodeId : undefined,
+          zerotierNetworkId: typeof b.zerotierNetworkId === 'string' ? b.zerotierNetworkId : undefined,
+          clientPublicKey: typeof b.clientPublicKey === 'string' ? b.clientPublicKey : undefined,
+          env: b.env && typeof b.env === 'object' ? (b.env as Record<string, unknown>) : undefined,
+        },
+        masterKey,
+      );
       hubEvents.emitUserUpdated(user.id);
       hubEvents.emitDevicesUpdated();
-      res.json({ ok: true, device, devices: listBoundDevicesForUser(db, user) });
+      res.json({ ok: true, device, devices: listBoundDevicesForUser(db, user, masterKey) });
     } catch (err) {
       const code = (err as { statusCode?: number }).statusCode || 400;
       res.status(code).json({ error: err instanceof Error ? err.message : '握手请求失败' });
@@ -419,7 +430,7 @@ export function createClientRouter(
     }
     hubEvents.emitUserUpdated(user.id);
     hubEvents.emitDevicesUpdated();
-    res.json({ ok: true, device: updated, devices: listBoundDevicesForUser(db, user) });
+    res.json({ ok: true, device: updated, devices: listBoundDevicesForUser(db, user, masterKey) });
   });
 
   router.get('/stream', (req: ClientRequest, res: Response) => {

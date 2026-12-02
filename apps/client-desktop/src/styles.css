@@ -1911,3 +1911,112 @@ html[data-theme='dark'] .btn-primary:hover:not(:disabled) {
   background: var(--bg-subtle);
 }
 
+.smac-banner--ok {
+  border-color: color-mix(in srgb, var(--success) 45%, transparent);
+  background: color-mix(in srgb, var(--success) 10%, var(--bg-solid));
+}
+
+/* Client Remote Agent Workspace (Host-identical embedded sandbox UI) */
+.smac-agent-view-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: calc(100vh - 118px);
+}
+
+.client-agent-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  flex: 1;
+  min-height: 0;
+}
+
+.client-agent-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem;
+  border-radius: 16px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+}
+
+.client-agent-bar-left {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  min-width: 0;
+  flex: 1 1 420px;
+}
+
+.client-agent-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.client-agent-sync-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.client-agent-bar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.client-agent-frame-wrap {
+  flex: 1;
+  min-height: 540px;
+  height: calc(100vh - 208px);
+  border-radius: 18px;
+  overflow: hidden;
+  border: 1px solid var(--border-color);
+  background: #0b0f19;
+  box-shadow: var(--shadow-card);
+}
+
+.client-agent-frame {
+  width: 100%;
+  height: 100%;
+  border: none;
+  display: block;
+  background: #0b0f19;
+}
+
+.client-agent-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 0.9rem;
+  padding: 3rem 1.8rem;
+  min-height: 360px;
+}
+
+.client-agent-empty h2 {
+  margin: 0;
+  font-size: 1.2rem;
+}
+
+.client-agent-empty p {
+  margin: 0;
+  max-width: 620px;
+  font-size: 0.9rem;
+  color: var(--text-muted);
+  line-height: 1.65;
+}
+
+

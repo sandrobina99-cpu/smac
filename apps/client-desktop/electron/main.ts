@@ -6,10 +6,18 @@ import {
   connectLocalToAdminNode,
   connectLocalToHost,
   disconnectLocalFromHost,
+  getFixedWorkspaceDir,
   getGuestLocalStatus,
   type AdminNodePayload,
   type HostBindingPayload,
 } from './guest-bridge';
+import {
+  connectTunnel,
+  disconnectTunnel,
+  getTunnelStatus,
+  syncWorkspaceNow,
+  type TunnelConnectInput,
+} from './client-tunnel';
 import { registerUpdater } from './updater';
 
 export interface ClientDesktopConfig {
@@ -126,9 +134,43 @@ app.whenReady().then(() => {
     (_event, adminNode: AdminNodePayload, deviceName?: string) =>
       connectLocalToAdminNode(adminNode, deviceName ? String(deviceName) : undefined),
   );
-  ipcMain.handle('guest:disconnect', (_event, hostPublicKey?: string) =>
-    disconnectLocalFromHost(hostPublicKey ? String(hostPublicKey) : undefined),
+  ipcMain.handle('guest:disconnect', (_event, hostPublicKey?: string) => {
+    disconnectTunnel();
+    return disconnectLocalFromHost(hostPublicKey ? String(hostPublicKey) : undefined);
+  });
+  ipcMain.handle('tunnel:connect', (_event, input: TunnelConnectInput) =>
+    connectTunnel(input),
   );
+  ipcMain.handle('tunnel:disconnect', () => disconnectTunnel());
+  ipcMain.handle('tunnel:status', () => getTunnelStatus());
+  ipcMain.handle('tunnel:sync-now', () => syncWorkspaceNow());
+  ipcMain.handle('workspace:open', async () => {
+    const dir = getFixedWorkspaceDir();
+    await shell.openPath(dir);
+    return dir;
+  });
+  ipcMain.handle('agent:open-popup', (_event, agentUrl: string) => {
+    const raw = String(agentUrl || '').trim();
+    if (!/^http:\/\/127\.0\.0\.1:\d+\//.test(raw)) {
+      throw new Error('仅允许打开本机受限隧道 Agent 地址');
+    }
+    const popup = new BrowserWindow({
+      width: 1220,
+      height: 820,
+      minWidth: 820,
+      minHeight: 560,
+      title: 'smac 远程 Agent 工作台',
+      icon: path.join(__dirname, '../build/icon.png'),
+      backgroundColor: '#0b0f19',
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    });
+    popup.loadURL(raw).catch(() => {});
+    return true;
+  });
   registerUpdater(ipcMain, 'client', () => BrowserWindow.getAllWindows()[0]?.webContents);
 
   createWindow();
@@ -138,6 +180,10 @@ app.whenReady().then(() => {
       createWindow();
     }
   });
+});
+
+app.on('before-quit', () => {
+  disconnectTunnel();
 });
 
 app.on('window-all-closed', () => {

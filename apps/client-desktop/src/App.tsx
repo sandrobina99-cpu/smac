@@ -25,15 +25,16 @@ import {
 } from './api';
 import { AgentImporter } from './components/AgentImporter';
 import { ChatPlayground } from './components/ChatPlayground';
+import { ClientAgentPanel } from './components/ClientAgentPanel';
 import { CopyButton } from './components/CopyButton';
 import { GuestHostPanel } from './components/GuestHostPanel';
 import { ModalDialog } from './components/ModalDialog';
 import { ToastRegion, type ToastItem } from './components/ToastRegion';
 import { UpdateCenter } from './components/UpdateCenter';
-import type { GuestLocalStatus } from './types';
+import type { ClientTunnelStatus, GuestLocalStatus } from './types';
 
 type ThemeMode = 'system' | 'light' | 'dark';
-type MainView = 'guest' | 'api' | 'chat' | 'agents';
+type MainView = 'guest' | 'agent' | 'api' | 'chat' | 'agents';
 type ApiSubTab = 'models' | 'usage';
 type SnippetKind = 'curl' | 'python' | 'codex';
 
@@ -66,6 +67,7 @@ export default function App() {
   );
   const [profile, setProfile] = useState<ClientProfile | null>(null);
   const [localStatus, setLocalStatus] = useState<GuestLocalStatus | null>(null);
+  const [tunnelStatus, setTunnelStatus] = useState<ClientTunnelStatus | null>(null);
   const [booting, setBooting] = useState(true);
 
   // Login form state
@@ -114,6 +116,7 @@ export default function App() {
   }, []);
 
   const handleLogout = useCallback((reason?: string) => {
+    window.desktopBridge?.disconnectTunnel?.().then(setTunnelStatus).catch(() => {});
     setToken('');
     setProfile(null);
     setStreamState('disconnected');
@@ -151,7 +154,16 @@ export default function App() {
 
   useEffect(() => {
     void reloadLocalStatus();
+    window.desktopBridge?.getTunnelStatus?.().then(setTunnelStatus).catch(() => {});
   }, [reloadLocalStatus]);
+
+  useEffect(() => {
+    if (!tunnelStatus?.connected) return;
+    const id = setInterval(() => {
+      window.desktopBridge?.getTunnelStatus?.().then(setTunnelStatus).catch(() => {});
+    }, 4000);
+    return () => clearInterval(id);
+  }, [tunnelStatus?.connected]);
 
   // Execute admin remote commands (switch_host / force_disconnect) targeting this machine
   const executeRemoteCommand = useCallback(
@@ -166,6 +178,7 @@ export default function App() {
       handledCommandIdsRef.current.add(command.id);
       try {
         if (command.type === 'force_disconnect') {
+          await window.desktopBridge.disconnectTunnel?.().then(setTunnelStatus).catch(() => {});
           await window.desktopBridge.disconnectGuestHost?.();
           await api.ackDeviceCommand(deviceId, {
             commandId: command.id,
@@ -198,6 +211,7 @@ export default function App() {
             return;
           }
           const existingBound = latestProfile?.boundDevices?.find((d) => d.id === deviceId);
+          await window.desktopBridge.disconnectTunnel?.().then(setTunnelStatus).catch(() => {});
           await window.desktopBridge.connectGuestAdminNode(
             targetNode,
             existingBound?.deviceName || st.deviceName,
@@ -622,6 +636,20 @@ export default function App() {
           </button>
           <button
             type="button"
+            className={`smac-view-btn${activeView === 'agent' ? ' active' : ''}`}
+            onClick={() => switchView('agent')}
+          >
+            远程 Agent
+            <span className="smac-nav-pill">
+              {tunnelStatus?.connected
+                ? '在线'
+                : currentBound?.sandboxReady
+                  ? '就绪'
+                  : '沙箱'}
+            </span>
+          </button>
+          <button
+            type="button"
             className={`smac-view-btn${activeView === 'api' ? ' active' : ''}`}
             onClick={() => switchView('api')}
           >
@@ -751,6 +779,24 @@ export default function App() {
               setProfile(next);
             }}
             onReloadLocalStatus={reloadLocalStatus}
+            onOpenAgent={() => switchView('agent')}
+          />
+        </div>
+      )}
+
+      {activeView === 'agent' && (
+        <div className="smac-view-body smac-agent-view-body">
+          <ClientAgentPanel
+            profile={profile}
+            localStatus={localStatus}
+            tunnelStatus={tunnelStatus}
+            onTunnelChange={setTunnelStatus}
+            onGoHandshake={() => switchView('guest')}
+            onRefreshProfile={async () => {
+              const next = await api.me();
+              setProfile(next);
+            }}
+            notify={notify}
           />
         </div>
       )}

@@ -92,6 +92,11 @@ function cleanDevice(raw) {
     handshakeStatus: ['pending', 'connected', 'rejected', 'disconnected'].includes(raw.handshakeStatus) ? raw.handshakeStatus : 'connected',
     pendingCommand: raw.pendingCommand && typeof raw.pendingCommand === 'object' ? raw.pendingCommand : null,
     guestDisconnected: Boolean(raw.guestDisconnected),
+    clientPublicKey: String(raw.clientPublicKey || '').trim(),
+    sandboxPort: Number(raw.sandboxPort) || 0,
+    sandboxWorkspaceDir: String(raw.sandboxWorkspaceDir || '').trim(),
+    sandboxReady: Boolean(raw.sandboxReady),
+    allowHostSubscriptions: Boolean(raw.allowHostSubscriptions),
     guestEnv: raw.guestEnv && typeof raw.guestEnv === 'object' ? raw.guestEnv : null,
     createdAt: raw.createdAt || nowIso(),
     updatedAt: raw.updatedAt || nowIso(),
@@ -171,6 +176,11 @@ function publicDevice(device) {
     handshakeStatus: device.handshakeStatus || 'connected',
     pendingCommand: device.pendingCommand || null,
     guestDisconnected: Boolean(device.guestDisconnected),
+    clientPublicKey: device.clientPublicKey || '',
+    sandboxPort: Number(device.sandboxPort) || 0,
+    sandboxWorkspaceDir: device.sandboxWorkspaceDir || '',
+    sandboxReady: Boolean(device.sandboxReady),
+    allowHostSubscriptions: Boolean(device.allowHostSubscriptions),
     guestEnv: device.guestEnv || null,
     createdAt: device.createdAt,
     updatedAt: device.updatedAt,
@@ -198,6 +208,11 @@ function setDeviceAccountBinding(id, binding) {
   if (binding.pendingCommand !== undefined) {
     target.pendingCommand = binding.pendingCommand && typeof binding.pendingCommand === 'object' ? binding.pendingCommand : null;
   }
+  if (binding.clientPublicKey !== undefined) target.clientPublicKey = String(binding.clientPublicKey || '').trim();
+  if (binding.sandboxPort !== undefined) target.sandboxPort = Number(binding.sandboxPort) || 0;
+  if (binding.sandboxWorkspaceDir !== undefined) target.sandboxWorkspaceDir = String(binding.sandboxWorkspaceDir || '').trim();
+  if (binding.sandboxReady !== undefined) target.sandboxReady = Boolean(binding.sandboxReady);
+  if (binding.allowHostSubscriptions !== undefined) target.allowHostSubscriptions = Boolean(binding.allowHostSubscriptions);
   if (binding.primaryIp) target.host = String(binding.primaryIp).trim();
   if (binding.fallbackIp !== undefined) {
     const fb = String(binding.fallbackIp || '').trim();
@@ -338,6 +353,11 @@ function mergeDeviceRecords(primary, secondary, preferredAdminKey) {
     guestDisconnected: isAdmin
       ? Boolean(secondary.isAdminNode ? secondary.guestDisconnected : primary.guestDisconnected)
       : Boolean(primary.guestDisconnected && secondary.guestDisconnected),
+    clientPublicKey: isAdmin ? '' : (primary.clientPublicKey || secondary.clientPublicKey || ''),
+    sandboxPort: isAdmin ? 0 : (primary.sandboxPort || secondary.sandboxPort || 0),
+    sandboxWorkspaceDir: isAdmin ? '' : (primary.sandboxWorkspaceDir || secondary.sandboxWorkspaceDir || ''),
+    sandboxReady: isAdmin ? false : Boolean(primary.sandboxReady || secondary.sandboxReady),
+    allowHostSubscriptions: isAdmin ? false : Boolean(primary.allowHostSubscriptions || secondary.allowHostSubscriptions),
     guestEnv: primary.guestEnv || secondary.guestEnv || null,
     createdAt: primary.createdAt || secondary.createdAt || nowIso(),
     updatedAt: nowIso(),
@@ -677,6 +697,11 @@ function validateDeviceInput(body, existing) {
     handshakeStatus: device.handshakeStatus || 'connected',
     pendingCommand: device.pendingCommand || null,
     guestDisconnected: Boolean(device.guestDisconnected),
+    clientPublicKey: device.clientPublicKey || '',
+    sandboxPort: Number(device.sandboxPort) || 0,
+    sandboxWorkspaceDir: device.sandboxWorkspaceDir || '',
+    sandboxReady: Boolean(device.sandboxReady),
+    allowHostSubscriptions: Boolean(device.allowHostSubscriptions),
     guestEnv: device.guestEnv || null,
     createdAt: device.createdAt,
     updatedAt: nowIso(),

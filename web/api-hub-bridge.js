@@ -13,6 +13,7 @@ const os = require('os');
 const remote = require('./remote');
 const guestPackager = require('./guest-packager');
 const adminMesh = require('./admin-mesh');
+const guestSandboxManager = require('./guest-sandbox-manager');
 
 const USER_HOME = process.env.USERPROFILE || os.homedir();
 const DATA_DIR = path.join(USER_HOME, '.smac');
@@ -195,7 +196,12 @@ function syncGuestDevicesFromList(gwDevices) {
       zerotierIp: gd.zerotierIp || '',
       sshUser: gd.sshUser || '',
       sshPort: gd.sshPort || 22,
-      os: gd.os || ''
+      os: gd.os || '',
+      clientPublicKey: gd.clientPublicKey || '',
+      sandboxPort: Number(gd.sandboxPort) || 0,
+      sandboxWorkspaceDir: gd.sandboxWorkspaceDir || '',
+      sandboxReady: Boolean(gd.sandboxReady),
+      allowHostSubscriptions: Boolean(gd.allowHostSubscriptions)
     };
     const match = local.find(ld =>
       !ld.isAdminNode && (
@@ -242,6 +248,52 @@ function syncGuestDevicesFromList(gwDevices) {
   }
 }
 
+let cachedPublicApiBaseUrl = '';
+let cachedPublicApiBaseAt = 0;
+
+async function resolveGatewayPublicApiBaseUrl() {
+  const st = readHubState();
+  const fallback = normalizeUrl(st.serverUrl || DEFAULT_GATEWAY_URL) + '/v1';
+  if (cachedPublicApiBaseUrl && Date.now() - cachedPublicApiBaseAt < 60000) {
+    return cachedPublicApiBaseUrl;
+  }
+  try {
+    const s = await hubFetch('GET', '/api/admin/settings', undefined, { timeoutMs: 8000 });
+    const raw = normalizeUrl(s && s.publicBaseUrl ? s.publicBaseUrl : '');
+    if (raw) {
+      cachedPublicApiBaseUrl = raw.endsWith('/v1') ? raw : (raw + '/v1');
+      cachedPublicApiBaseAt = Date.now();
+      return cachedPublicApiBaseUrl;
+    }
+  } catch { }
+  return fallback;
+}
+
+async function reconcileGuestSandboxesFromDevices(devices) {
+  const st = readHubState();
+  if (!st.token) {
+    guestSandboxManager.stopAll();
+    return;
+  }
+  const localId = adminMesh.getLocalAdminNodeId();
+  const hostName = String(os.hostname() || 'smac-host').replace(/\.local$/i, '');
+  let users = [];
+  try {
+    const uRes = await hubFetch('GET', '/api/admin/users', undefined, { timeoutMs: 10000 });
+    users = Array.isArray(uRes.users) ? uRes.users : [];
+  } catch { }
+  const apiBaseUrl = await resolveGatewayPublicApiBaseUrl();
+  await guestSandboxManager.reconcile({
+    localAdminNodeId: localId,
+    hostName,
+    gatewayDevices: devices,
+    gatewayUsers: users,
+    apiBaseUrl,
+    reportSandboxFn: (devId, payload) =>
+      hubFetch('POST', '/api/admin/devices/' + encodeURIComponent(devId) + '/sandbox', payload, { timeoutMs: 10000 })
+  });
+}
+
 function applyTopologySnapshot(snapshot) {
   const nodes = snapshot && Array.isArray(snapshot.nodes) ? snapshot.nodes : [];
   const devices = snapshot && Array.isArray(snapshot.devices) ? snapshot.devices : [];
@@ -251,6 +303,7 @@ function applyTopologySnapshot(snapshot) {
   try { adminMesh.syncAuthorizedAdminPeers(peers); } catch { }
   try { remote.syncAdminPeers(localId, peers, adminMesh.getKeyPath()); } catch { }
   try { syncGuestDevicesFromList(devices); } catch { }
+  reconcileGuestSandboxesFromDevices(devices).catch(() => { });
   meshState.lastEventAt = Date.now();
   writeHubState({ lastSyncAt: Date.now() });
   notifyChanged();
@@ -403,6 +456,7 @@ async function logoutAdmin() {
   }
   writeHubState({ token: '' });
   adminNodesCache = [];
+  try { guestSandboxManager.stopAll(); } catch { }
   try { adminMesh.syncAuthorizedAdminPeers([]); } catch { }
   try { remote.syncAdminPeers(localId, [], adminMesh.getKeyPath()); } catch { }
   notifyChanged();

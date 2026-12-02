@@ -94,6 +94,12 @@ export interface GuestDeviceBinding {
   zerotierNetworkId: string;
   connected: boolean;
   sshAuthorized: boolean;
+  clientPublicKey?: string;
+  sandboxPort?: number;
+  sandboxToken?: string;
+  sandboxWorkspaceDir?: string;
+  sandboxReady?: boolean;
+  allowHostSubscriptions?: boolean;
   env?: Record<string, unknown> | null;
   lastSeenAt: number;
   createdAt: number;
@@ -128,6 +134,7 @@ export interface AdminUserRow {
   boundDevices?: GuestDeviceBinding[];
   deviceCount?: number;
   autoApproveHandshake?: boolean;
+  allowHostSubscriptions?: boolean;
 }
 
 export interface UsageLogRow {
@@ -210,6 +217,7 @@ export interface ClientProfile {
     modelAccessMode: ModelAccessMode;
     createdAt: number;
     autoApproveHandshake?: boolean;
+    allowHostSubscriptions?: boolean;
   };
   api: {
     baseUrl: string;

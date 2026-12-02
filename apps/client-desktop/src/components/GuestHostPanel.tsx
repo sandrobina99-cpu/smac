@@ -18,6 +18,7 @@ interface GuestHostPanelProps {
   notify: (message: string, tone?: ToastItem['tone']) => void;
   onRefreshProfile: () => Promise<void>;
   onReloadLocalStatus: () => Promise<void>;
+  onOpenAgent: () => void;
 }
 
 function handshakeLabel(status?: HandshakeStatus, connected?: boolean): { text: string; tone: string } {
@@ -34,6 +35,7 @@ export function GuestHostPanel({
   notify,
   onRefreshProfile,
   onReloadLocalStatus,
+  onOpenAgent,
 }: GuestHostPanelProps) {
   const adminNodes: AdminNodeInfo[] = profile.adminNodes ?? [];
   const boundDevices: GuestDeviceBinding[] = profile.boundDevices ?? [];
@@ -108,6 +110,7 @@ export function GuestHostPanel({
         zerotierNetworkId: localRes.device.zerotierNetworkId,
         targetAdminNodeId: selectedNode.id,
         sshAuthorized: true,
+        clientPublicKey: localRes.device.clientPublicKey,
       });
 
       await onReloadLocalStatus();
@@ -230,6 +233,33 @@ export function GuestHostPanel({
       {currentBound?.handshakeStatus === 'rejected' && (
         <div className="smac-banner smac-banner--danger" role="status">
           <strong>握手请求已被拒绝：</strong>管理员主机「{currentBound.hostAdminName || currentBound.hostAdminNodeId}」拒绝了本次接入，你可以重新选择目标主机发起握手或主动断联。
+        </div>
+      )}
+
+      {currentBound?.connected && currentBound.handshakeStatus === 'connected' && (
+        <div className="smac-banner smac-banner--ok" role="status" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '1rem', flexWrap: 'wrap' }}>
+          <div>
+            <strong>主机专属隔离沙箱{currentBound.sandboxReady ? '已就绪' : '初始化中'}：</strong>
+            本机固定目录 <code className="mono">{localStatus?.workspaceDir || '~/smac-workspace'}</code> ⇄ 主机隔离目录{' '}
+            <code className="mono">{currentBound.sandboxWorkspaceDir || `~/smac-guests/${profile.user.username}`}</code>
+            （{profile.user.allowHostSubscriptions ? '默认云端分发 API · 允许主机订阅' : '默认绑定云端分发 API · 严禁越权访问根目录外文件'}）
+          </div>
+          <div className="row-actions">
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void window.desktopBridge?.openWorkspaceDir?.()}
+            >
+              打开工作目录
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={onOpenAgent}
+            >
+              进入远程 Agent 工作台
+            </button>
+          </div>
         </div>
       )}
 

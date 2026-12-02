@@ -332,6 +332,21 @@
         : '');
 
     const lockAttr = operable ? '' : ' disabled title="仅限直连主机操作"';
+    const safeAcctUser = String(device.accountUsername || '').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '');
+    const sandboxDirLabel = device.sandboxWorkspaceDir || (safeAcctUser ? ('~/smac-guests/' + safeAcctUser) : '');
+    const sandboxHtml = (!isAdmin && operable && safeAcctUser)
+      ? '<div class="guest-sandbox-box">' +
+          '<div class="guest-sandbox-head">' +
+            '<b>客机隔离沙箱 · ' + (device.sandboxReady ? ('运行中 · 端口 ' + esc(device.sandboxPort || '')) : (device.clientPublicKey ? '准备启动中…' : '等待客户端上报 SSH 公钥')) + '</b>' +
+            '<span class="hub-host-sub-pill' + (device.allowHostSubscriptions ? ' on' : '') + '">' + (device.allowHostSubscriptions ? '允许复用主机订阅' : '默认云端分发 API') + '</span>' +
+          '</div>' +
+          '<div class="guest-sandbox-path">' +
+            '<span>固定根目录：<code>' + esc(sandboxDirLabel) + '</code></span>' +
+            '<button class="btn ghost tiny" type="button" data-action="open-guest-sandbox"><svg><use href="#i-folder"/></svg>打开隔离目录</button>' +
+          '</div>' +
+        '</div>'
+      : '';
+
     const cardClasses = [
       'device-card',
       isAdmin ? 'is-admin-node' : '',
@@ -362,11 +377,12 @@
         pendingBannerHtml +
         lockBarHtml +
         pendingCmdHtml +
+        sandboxHtml +
         envHtml +
         '<div class="device-note' + (device.lastError && !device.lastConnectedAt ? ' bad' : '') + '">' + last + '</div>' +
         '<div class="device-quick-row">' +
           (!isAdmin ? '<button class="btn ghost tiny" data-action="bind-account" title="为该客机分配或切换归属账号（支持同一账号下绑定多台客机）"><svg><use href="#i-shield"/></svg>' + (device.accountUsername ? '换绑账号' : '绑定账号') + '</button>' : '') +
-          '<button class="btn ghost tiny" data-action="sync-add"' + lockAttr + '><svg><use href="#i-folder"/></svg>定同步目录</button>' +
+          (isAdmin ? '<button class="btn ghost tiny" data-action="sync-add"' + lockAttr + '><svg><use href="#i-folder"/></svg>定同步目录</button>' : '') +
           '<button class="btn ghost tiny" data-action="send-desktop"' + lockAttr + '><svg><use href="#i-send"/></svg>发到桌面</button>' +
           '<button class="btn ghost tiny" data-action="open-agent"' + lockAttr + '><svg><use href="#i-server"/></svg>无头 Agent</button>' +
           '<button class="btn ghost tiny" data-action="zt-join"' + lockAttr + '><svg><use href="#i-link"/></svg>同组 ZeroTier</button>' +
@@ -1252,6 +1268,11 @@
             notify(device.name + ' 环境检测完成：' + dCount + ' 个 Desktop，' + cCount + ' 个 CLI', 'ok');
             loadDevices();
           })
+          .catch(err => notify(err.message, 'error'));
+      } else if (action === 'open-guest-sandbox') {
+        if (!device.accountUsername) return;
+        post('/api/guest-sandbox/open-dir', { username: device.accountUsername })
+          .then(res => notify('已打开客机隔离根目录：' + (res.dir || '~/smac-guests/' + device.accountUsername), 'ok', 2800))
           .catch(err => notify(err.message, 'error'));
       } else if (action === 'bind-account' && typeof window.SmacHub === 'object') {
         window.SmacHub.openBindDeviceModal(device);

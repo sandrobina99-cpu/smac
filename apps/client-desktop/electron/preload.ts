@@ -25,4 +25,10 @@ contextBridge.exposeInMainWorld('desktopBridge', {
     ipcRenderer.invoke('guest:connect-node', adminNode, deviceName),
   disconnectGuestHost: (hostPublicKey?: string) =>
     ipcRenderer.invoke('guest:disconnect', hostPublicKey),
+  connectTunnel: (input: unknown) => ipcRenderer.invoke('tunnel:connect', input),
+  disconnectTunnel: () => ipcRenderer.invoke('tunnel:disconnect'),
+  getTunnelStatus: () => ipcRenderer.invoke('tunnel:status'),
+  syncWorkspaceNow: () => ipcRenderer.invoke('tunnel:sync-now'),
+  openWorkspaceDir: () => ipcRenderer.invoke('workspace:open'),
+  openAgentPopup: (agentUrl: string) => ipcRenderer.invoke('agent:open-popup', agentUrl),
 });
