@@ -194,6 +194,8 @@ function syncGuestDevicesFromList(gwDevices) {
       primaryIp: gd.primaryIp || '',
       fallbackIp: gd.fallbackIp || '',
       zerotierIp: gd.zerotierIp || '',
+      zerotierNodeId: gd.zerotierNodeId || '',
+      zerotierNetworkId: gd.zerotierNetworkId || '',
       sshUser: gd.sshUser || '',
       sshPort: gd.sshPort || 22,
       os: gd.os || '',

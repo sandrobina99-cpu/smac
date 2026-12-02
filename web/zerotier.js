@@ -126,12 +126,53 @@ function runLocalCli(cli, args, timeoutMs = 8000) {
   };
 }
 
-function firstIpv4FromAssigned(list) {
+function ipv4ToInt(ip) {
+  const parts = String(ip || '').split('.').map(Number);
+  if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return (((parts[0] << 24) >>> 0) + ((parts[1] << 16) >>> 0) + ((parts[2] << 8) >>> 0) + parts[3]) >>> 0;
+}
+
+function ipMatchesCidr(ip, cidr) {
+  const [net, pStr] = String(cidr || '').trim().split('/');
+  const ipInt = ipv4ToInt(ip);
+  const netInt = ipv4ToInt(net);
+  const prefix = Number(pStr);
+  if (ipInt === null || netInt === null || !Number.isInteger(prefix) || prefix < 1 || prefix > 32) return false;
+  const mask = prefix === 32 ? 0xffffffff : (~((1 << (32 - prefix)) - 1)) >>> 0;
+  return (ipInt & mask) === (netInt & mask);
+}
+
+function firstIpv4FromAssigned(list, routes) {
   const arr = Array.isArray(list) ? list : String(list || '').split(',');
+  const ips = [];
   for (const item of arr) {
     const ip = String(item || '').trim().split('/')[0].trim();
-    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return ip;
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip) && !ips.includes(ip)) ips.push(ip);
   }
+  if (!ips.length) return '';
+  if (Array.isArray(routes) && routes.length) {
+    const targets = routes.map(r => String((r && r.target) || r || '').trim()).filter(Boolean);
+    const hit = ips.find(ip => targets.some(t => ipMatchesCidr(ip, t)));
+    if (hit) return hit;
+  }
+  return ips[0];
+}
+
+function findIfaceIpForNetworkId(networkId) {
+  const nwid = normalizeNetworkId(networkId);
+  if (!nwid) return '';
+  try {
+    const ifaces = os.networkInterfaces() || {};
+    for (const [name, list] of Object.entries(ifaces)) {
+      const m = /\[([0-9a-f]{16})\]/i.exec(String(name || ''));
+      if (!m || m[1].toLowerCase() !== nwid) continue;
+      for (const item of (list || [])) {
+        if (!item || item.internal || item.family !== 'IPv4') continue;
+        const ip = String(item.address || '').trim();
+        if (ip && !ip.startsWith('169.254.')) return ip;
+      }
+    }
+  } catch { }
   return '';
 }
 
@@ -144,6 +185,7 @@ function parseListNetworks(rawText) {
       if (Array.isArray(arr)) {
         return arr.map(n => {
           const assigned = Array.isArray(n.assignedAddresses) ? n.assignedAddresses : [];
+          const routes = Array.isArray(n.routes) ? n.routes : [];
           return {
             nwid: String(n.nwid || n.id || '').toLowerCase(),
             name: String(n.name || ''),
@@ -152,7 +194,7 @@ function parseListNetworks(rawText) {
             type: String(n.type || ''),
             dev: String(n.portDeviceName || ''),
             ips: assigned,
-            ipv4: firstIpv4FromAssigned(assigned)
+            ipv4: firstIpv4FromAssigned(assigned, routes)
           };
         }).filter(n => n.nwid);
       }
@@ -236,9 +278,11 @@ function getLocalStatus(overrideNetworkId) {
 
   const authError = /401|authtoken|permission|access denied|cannot open/i.test((infoRes.stderr || '') + ' ' + (netRes.stderr || ''));
   const target = networkId ? (networks.find(n => n.nwid === networkId) || null) : null;
-  const computedStatus = authError
-    ? 'NEED_PERMISSION'
-    : (!networkId ? 'UNCONFIGURED' : (target ? target.status : 'NOT_JOINED'));
+  const fallbackIfaceIp = (!target && networkId) ? findIfaceIpForNetworkId(networkId) : '';
+  const resolvedIp = (target && target.ipv4) || fallbackIfaceIp || '';
+  const computedStatus = target
+    ? target.status
+    : (fallbackIfaceIp ? 'OK' : (authError ? 'NEED_PERMISSION' : (!networkId ? 'UNCONFIGURED' : 'NOT_JOINED')));
 
   return {
     ok: true,
@@ -246,16 +290,16 @@ function getLocalStatus(overrideNetworkId) {
     cliPath: cli.path,
     nodeId: info.nodeId,
     version: info.version,
-    online: info.online,
+    online: info.online || Boolean(fallbackIfaceIp),
     networkId,
-    joined: Boolean(target),
+    joined: Boolean(target || fallbackIfaceIp),
     status: computedStatus,
     networkName: target ? target.name : '',
-    ip: target ? target.ipv4 : '',
+    ip: resolvedIp,
     networks,
     centralUrl,
     downloadUrl: DOWNLOAD_URL,
-    permissionHint: authError
+    permissionHint: (authError && !fallbackIfaceIp)
       ? (IS_WIN ? '需要管理员权限访问 ZeroTier 服务（或以管理员启动控制台）' : '请确认当前用户可访问 ZeroTier 服务')
       : ''
   };

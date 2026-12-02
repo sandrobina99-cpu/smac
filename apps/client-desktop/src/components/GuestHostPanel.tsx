@@ -107,6 +107,7 @@ export function GuestHostPanel({
         primaryIp: localRes.device.primaryIp,
         fallbackIp: localRes.device.fallbackIp,
         zerotierIp: localRes.device.zerotierIp,
+        zerotierNodeId: localRes.device.zerotierNodeId || '',
         zerotierNetworkId: localRes.device.zerotierNetworkId,
         targetAdminNodeId: selectedNode.id,
         sshAuthorized: true,
@@ -116,14 +117,19 @@ export function GuestHostPanel({
       await onReloadLocalStatus();
       await onRefreshProfile();
 
+      const ztMissingHint =
+        selectedNode.zerotierNetworkId && !localRes.device.zerotierIp
+          ? `（注意：本机尚未加入目标主机的 ZeroTier 组 ${selectedNode.zerotierNetworkId}，跨网直连请先入组并授权）`
+          : '';
+
       if (gwRes.autoApproved) {
         notify(
-          `握手已自动通过，本机已由管理员主机「${selectedNode.nodeName}」直连`,
-          'success',
+          `握手已自动通过，本机已由管理员主机「${selectedNode.nodeName}」直连${ztMissingHint}`,
+          ztMissingHint ? 'info' : 'success',
         );
       } else {
         notify(
-          `握手请求已发送至「${selectedNode.nodeName}」，等待该主机点击「批准接入」`,
+          `握手请求已发送至「${selectedNode.nodeName}」，等待该主机点击「批准接入」${ztMissingHint}`,
           'info',
         );
       }

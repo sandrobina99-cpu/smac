@@ -49,6 +49,8 @@ export interface GuestLocalStatus {
   primaryIp: string;
   fallbackIp: string;
   zerotierIp: string;
+  zerotierNodeId?: string;
+  zerotierNetworkId?: string;
   sshAuthorized: boolean;
   authorizedAdminNodeId: string;
   clientPublicKey: string;
@@ -69,6 +71,7 @@ export interface GuestConnectResult {
     primaryIp: string;
     fallbackIp: string;
     zerotierIp: string;
+    zerotierNodeId?: string;
     zerotierNetworkId: string;
     targetAdminNodeId: string;
     connected: boolean;

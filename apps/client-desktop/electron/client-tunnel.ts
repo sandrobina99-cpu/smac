@@ -151,13 +151,102 @@ function killProc(proc: ChildProcess | null): void {
   }
 }
 
-function candidateIpsFor(node: AdminNodePayload): string[] {
-  const out: string[] = [];
-  for (const raw of [node.primaryIp, node.fallbackIp, node.zerotierIp]) {
-    const ip = String(raw || '').trim();
-    if (ip && !out.includes(ip)) out.push(ip);
+function ipv4Prefix(ip: string, octets: 2 | 3): string {
+  const parts = String(ip || '').trim().split('.');
+  if (parts.length !== 4) return '';
+  return parts.slice(0, octets).join('.');
+}
+
+function isTailscaleIp(ip: string): boolean {
+  return /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\.\d{1,3}\.\d{1,3}$/.test(ip);
+}
+
+function isPrivateLanIp(ip: string): boolean {
+  return (
+    /^192\.168\.\d{1,3}\.\d{1,3}$/.test(ip) ||
+    /^172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(ip) ||
+    /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ip)
+  );
+}
+
+function isVirtualLanAdapter(ifName: string): boolean {
+  const lower = String(ifName || '').toLowerCase();
+  return /vethernet|\bwsl\b|hyper-v|vmware|vmnet|virtualbox|\bvbox|docker|podman|virbr|\bbr-|\bveth|mihomo|clash|sing-box|\bmeta\b|wintun|loopback/.test(
+    lower,
+  );
+}
+
+function isZeroTierAdapter(ifName: string): boolean {
+  const lower = String(ifName || '').toLowerCase();
+  return lower.includes('zerotier') || /^zt[0-9a-z_-]*/.test(lower) || /^feth\d+/.test(lower);
+}
+
+export interface TunnelCandidate {
+  ip: string;
+  rank: number;
+}
+
+export function orderCandidateIps(
+  node: AdminNodePayload,
+  ifaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = os.networkInterfaces(),
+): TunnelCandidate[] {
+  const lan24s = new Set<string>();
+  const zt24s = new Set<string>();
+  const zt16s = new Set<string>();
+  let hasTailscale = false;
+
+  for (const [name, list] of Object.entries(ifaces || {})) {
+    const isZt = isZeroTierAdapter(name);
+    const isVirt = !isZt && isVirtualLanAdapter(name);
+    for (const item of list || []) {
+      if (!item || item.internal || item.family !== 'IPv4') continue;
+      const ip = String(item.address || '').trim();
+      if (!ip || ip.startsWith('169.254.') || ip.startsWith('198.18.') || ip.startsWith('198.19.')) continue;
+      if (isZt) {
+        zt24s.add(ipv4Prefix(ip, 3));
+        zt16s.add(ipv4Prefix(ip, 2));
+      } else if (isTailscaleIp(ip)) {
+        hasTailscale = true;
+      } else if (!isVirt && isPrivateLanIp(ip)) {
+        lan24s.add(ipv4Prefix(ip, 3));
+      }
+    }
   }
-  return out;
+
+  const raw: string[] = [];
+  for (const entry of [node.primaryIp, node.fallbackIp, node.zerotierIp]) {
+    const ip = String(entry || '').trim();
+    if (ip && !raw.includes(ip)) raw.push(ip);
+  }
+
+  const explicitZt = String(node.zerotierIp || '').trim();
+  return raw
+    .map((ip, idx) => {
+      const p24 = ipv4Prefix(ip, 3);
+      const p16 = ipv4Prefix(ip, 2);
+      const isZtTarget = Boolean(explicitZt && ip === explicitZt);
+      let rank = 3;
+      if (!isZtTarget && !isTailscaleIp(ip) && lan24s.has(p24)) {
+        rank = 0; // Same LAN /24
+      } else if (zt24s.has(p24)) {
+        rank = 1; // Same ZeroTier /24
+      } else if (isZtTarget && zt16s.has(p16)) {
+        rank = 1.5; // Same ZeroTier /16
+      } else if (isTailscaleIp(ip) && hasTailscale) {
+        rank = 2; // Both on Tailscale
+      } else if (isZtTarget || !isPrivateLanIp(ip)) {
+        rank = 3; // ZeroTier or public IP
+      } else {
+        rank = 4; // Unmatched foreign LAN or Tailscale without local Tailscale
+      }
+      return { ip, rank, idx };
+    })
+    .sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+    .map(({ ip, rank }) => ({ ip, rank }));
+}
+
+function candidateIpsFor(node: AdminNodePayload): TunnelCandidate[] {
+  return orderCandidateIps(node);
 }
 
 // ---------- Fixed-Root Conflict-Safe Bidirectional Sync ----------
@@ -559,8 +648,8 @@ export async function connectTunnel(input: TunnelConnectInput): Promise<ClientTu
   disconnectTunnel();
 
   const keyPair = ensureClientSshKeyPair();
-  const ips = candidateIpsFor(hostNode);
-  if (!ips.length) {
+  const candidates = candidateIpsFor(hostNode);
+  if (!candidates.length) {
     throw new Error('目标管理员主机没有可用的 IP 地址（局域网 / Tailscale / ZeroTier）');
   }
 
@@ -577,7 +666,11 @@ export async function connectTunnel(input: TunnelConnectInput): Promise<ClientTu
   const sshPort = Number(hostNode.sshPort) || 22;
   const errors: string[] = [];
 
-  for (const ip of ips) {
+  for (let i = 0; i < candidates.length; i += 1) {
+    const { ip, rank } = candidates[i];
+    const hasMore = i < candidates.length - 1;
+    const connectTimeoutSec = hasMore && rank >= 4 ? 3 : 6;
+    const probeWindowMs = hasMore && rank >= 4 ? 4500 : 9000;
     const localPort = await allocateLoopbackPort();
     const args = [
       '-N',
@@ -585,7 +678,7 @@ export async function connectTunnel(input: TunnelConnectInput): Promise<ClientTu
       '-o', 'BatchMode=yes',
       '-o', 'ExitOnForwardFailure=yes',
       '-o', 'StrictHostKeyChecking=accept-new',
-      '-o', 'ConnectTimeout=6',
+      '-o', `ConnectTimeout=${connectTimeoutSec}`,
       '-o', 'ServerAliveInterval=15',
       '-o', 'ServerAliveCountMax=3',
       '-i', keyPair.keyPath,
@@ -609,7 +702,7 @@ export async function connectTunnel(input: TunnelConnectInput): Promise<ClientTu
       exited = true;
     });
 
-    const deadline = Date.now() + 7500;
+    const deadline = Date.now() + probeWindowMs;
     let healthy = false;
     while (Date.now() < deadline && !exited) {
       if (await probeAgentHealth(localPort, sandboxToken)) {

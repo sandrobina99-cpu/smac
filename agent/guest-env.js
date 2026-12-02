@@ -502,18 +502,40 @@ function findFileRecursive(rootDir, fileName, maxDepth = 4) {
   return walk(rootDir, 0);
 }
 
-function detectNetworkAndMachine() {
+function isVirtualLanAdapter(ifName) {
+  const lower = String(ifName || '').toLowerCase();
+  return /vethernet|\bwsl\b|hyper-v|vmware|vmnet|virtualbox|\bvbox|docker|podman|virbr|\bbr-|\bveth|mihomo|clash|sing-box|\bmeta\b|wintun|hamachi|radmin|loopback|teredo|isatap/.test(lower);
+}
+
+function readConfiguredZerotierNetworkId(home) {
+  try {
+    const cfg = readJsonSafe(path.join(home, '.smac', 'config.json'));
+    const raw = String((cfg && cfg.zerotierNetworkId) || '').trim().toLowerCase();
+    return /^[0-9a-f]{16}$/.test(raw) ? raw : '';
+  } catch {
+    return '';
+  }
+}
+
+function detectNetworkAndMachine(opts) {
   const home = os.homedir();
-  const interfaces = os.networkInterfaces() || {};
+  const preferredZtNwid = String((opts && opts.zerotierNetworkId) || readConfiguredZerotierNetworkId(home) || '').trim().toLowerCase();
+  const interfaces = (opts && opts.interfaces) || os.networkInterfaces() || {};
   const lanIps = [];
+  const virtualLanIps = [];
   const tailscaleIps = [];
   const zerotierIps = [];
+  const preferredZerotierIps = [];
   const meshIps = [];
   const publicIps = [];
 
   for (const [ifName, list] of Object.entries(interfaces)) {
-    const isZtIf = /zerotier|\bzt|\bfeth\d/i.test(String(ifName || ''));
-    const isMeshIf = isZtIf || /tailscale|wireguard|\bwg\d/i.test(String(ifName || ''));
+    const rawName = String(ifName || '');
+    const nwidMatch = /\[([0-9a-f]{16})\]/i.exec(rawName);
+    const ifaceNwid = nwidMatch ? nwidMatch[1].toLowerCase() : '';
+    const isZtIf = Boolean(ifaceNwid) || /zerotier|\bzt|\bfeth\d/i.test(rawName);
+    const isMeshIf = isZtIf || /tailscale|wireguard|\bwg\d/i.test(rawName);
+    const isVirtLan = !isMeshIf && isVirtualLanAdapter(rawName);
     for (const item of (list || [])) {
       if (!item || item.internal || item.family !== 'IPv4') continue;
       const ip = String(item.address || '').trim();
@@ -529,14 +551,33 @@ function detectNetworkAndMachine() {
         if (!tailscaleIps.includes(ip)) tailscaleIps.push(ip);
         if (!meshIps.includes(ip)) meshIps.push(ip);
       } else if (isZtIf) {
+        if (preferredZtNwid && ifaceNwid === preferredZtNwid) {
+          if (!preferredZerotierIps.includes(ip)) preferredZerotierIps.push(ip);
+        }
         if (!zerotierIps.includes(ip)) zerotierIps.push(ip);
         if (!meshIps.includes(ip)) meshIps.push(ip);
       } else if (isMeshIf) {
         if (!meshIps.includes(ip)) meshIps.push(ip);
       } else if (isPrivate) {
-        if (!lanIps.includes(ip)) lanIps.push(ip);
-      } else {
+        if (isVirtLan) {
+          if (!virtualLanIps.includes(ip)) virtualLanIps.push(ip);
+        } else {
+          if (!lanIps.includes(ip)) lanIps.push(ip);
+        }
+      } else if (!isVirtLan) {
         if (!publicIps.includes(ip)) publicIps.push(ip);
+      }
+    }
+  }
+
+  // 若配置了目标 ZeroTier 组号且本机网卡中精确命中，将其排到 zerotierIps 最前
+  if (preferredZerotierIps.length) {
+    for (let i = preferredZerotierIps.length - 1; i >= 0; i -= 1) {
+      const ip = preferredZerotierIps[i];
+      const idx = zerotierIps.indexOf(ip);
+      if (idx > 0) {
+        zerotierIps.splice(idx, 1);
+        zerotierIps.unshift(ip);
       }
     }
   }
@@ -572,7 +613,7 @@ function detectNetworkAndMachine() {
   try { user = os.userInfo().username; } catch { }
   if (!user) user = process.env.USERNAME || process.env.USER || '';
 
-  const primaryIp = lanIps[0] || meshIps[0] || publicIps[0] || '';
+  const primaryIp = lanIps[0] || meshIps[0] || publicIps[0] || virtualLanIps[0] || '';
   const fallbackIp = (meshIps[0] && meshIps[0] !== primaryIp)
     ? meshIps[0]
     : ((publicIps[0] && publicIps[0] !== primaryIp) ? publicIps[0] : (lanIps[1] || ''));

@@ -237,37 +237,88 @@ function isTailscaleIp(host) {
   return /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\.\d{1,3}\.\d{1,3}$/.test(String(host || '').trim());
 }
 
-function classifyHost(host, device, allHosts) {
-  const ip = String(host || '').trim();
-  const ztIp = String((device && device.zerotierIp) || '').trim();
-  if (ztIp && ip === ztIp) {
-    return { kind: 'zerotier', label: 'ZeroTier', rank: 3 };
-  }
-  if (isTailscaleIp(ip)) {
-    return { kind: 'tailscale', label: 'Tailscale', rank: 2 };
-  }
-  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(ip) || /^172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(ip)) {
-    return { kind: 'lan', label: '局域网', rank: 1 };
-  }
-  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ip)) {
-    // 10.x.x.x is treated as ZeroTier when paired with Tailscale/LAN or typical ZeroTier ranges
-    const hasLanOrTs = (allHosts || []).some(h => h !== ip && (isTailscaleIp(h) || /^192\.168\.|^172\.(1[6-9]|2\d|3[01])\./.test(h)));
-    if (hasLanOrTs || /^10\.(21|147|241|242|243|244)\./.test(ip)) {
-      return { kind: 'zerotier', label: 'ZeroTier', rank: 3 };
-    }
-    return { kind: 'lan', label: '局域网', rank: 1 };
-  }
-  return { kind: 'public', label: '直连', rank: 4 };
+function ipPrefix(host, octets) {
+  const parts = String(host || '').trim().split('.');
+  if (parts.length !== 4) return '';
+  return parts.slice(0, octets).join('.');
 }
 
-function orderedHosts(device) {
+let localSubnetCache = { at: 0, ctx: null };
+
+function getLocalSubnetContext() {
+  if (localSubnetCache.ctx && Date.now() - localSubnetCache.at < 15000) {
+    return localSubnetCache.ctx;
+  }
+  const lan24s = new Set();
+  const zt24s = new Set();
+  const zt16s = new Set();
+  let hasTailscale = false;
+  try {
+    const ifaces = os.networkInterfaces() || {};
+    for (const [name, list] of Object.entries(ifaces)) {
+      const lower = String(name || '').toLowerCase();
+      const isZt = lower.includes('zerotier') || /^zt[0-9a-z_-]*/.test(lower) || /^feth\d+/.test(lower);
+      const isVirt = !isZt && /vethernet|\bwsl\b|hyper-v|vmware|vmnet|virtualbox|\bvbox|docker|podman|virbr|\bbr-|\bveth|mihomo|clash|sing-box|\bmeta\b|wintun|loopback/.test(lower);
+      for (const item of (list || [])) {
+        if (!item || item.internal || item.family !== 'IPv4') continue;
+        const ip = String(item.address || '').trim();
+        if (!ip || ip.startsWith('169.254.') || ip.startsWith('198.18.') || ip.startsWith('198.19.')) continue;
+        if (isZt) {
+          zt24s.add(ipPrefix(ip, 3));
+          zt16s.add(ipPrefix(ip, 2));
+        } else if (isTailscaleIp(ip)) {
+          hasTailscale = true;
+        } else if (!isVirt && (/^192\.168\.|^172\.(1[6-9]|2\d|3[01])\.|^10\./.test(ip))) {
+          lan24s.add(ipPrefix(ip, 3));
+        }
+      }
+    }
+  } catch { }
+  const ctx = { lan24s, zt24s, zt16s, hasTailscale };
+  localSubnetCache = { at: Date.now(), ctx };
+  return ctx;
+}
+
+function classifyHost(host, device, allHosts, localCtx) {
+  const ip = String(host || '').trim();
+  const ctx = localCtx || getLocalSubnetContext();
+  const p24 = ipPrefix(ip, 3);
+  const p16 = ipPrefix(ip, 2);
+  const ztIp = String((device && device.zerotierIp) || '').trim();
+  if (ztIp && ip === ztIp) {
+    const rank = ctx.zt24s.has(p24) ? 2.5 : (ctx.zt16s.has(p16) ? 2.8 : 3);
+    return { kind: 'zerotier', label: 'ZeroTier', rank };
+  }
+  if (isTailscaleIp(ip)) {
+    return { kind: 'tailscale', label: 'Tailscale', rank: ctx.hasTailscale ? 2 : 5 };
+  }
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(ip) || /^172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(ip)) {
+    // Same-subnet LAN stays rank 1; foreign/virtual LAN (e.g. 172.20.64.1 WSL or 192.168.1.x from 192.168.31.x)
+    // is demoted behind directly-matching Tailscale/ZeroTier while still kept as fallback.
+    const sameSubnet = ctx.lan24s.size === 0 || ctx.lan24s.has(p24);
+    return { kind: 'lan', label: '局域网', rank: sameSubnet ? 1 : 4 };
+  }
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ip)) {
+    const hasLanOrTs = (allHosts || []).some(h => h !== ip && (isTailscaleIp(h) || /^192\.168\.|^172\.(1[6-9]|2\d|3[01])\./.test(h)));
+    if (ctx.zt24s.has(p24) || hasLanOrTs || /^10\.(21|147|241|242|243|244)\./.test(ip)) {
+      const rank = ctx.zt24s.has(p24) ? 2.5 : 3;
+      return { kind: 'zerotier', label: 'ZeroTier', rank };
+    }
+    const sameSubnet = ctx.lan24s.size === 0 || ctx.lan24s.has(p24);
+    return { kind: 'lan', label: '局域网', rank: sameSubnet ? 1 : 4 };
+  }
+  return { kind: 'public', label: '直连', rank: 3.5 };
+}
+
+function orderedHosts(device, localCtx) {
   const raw = [];
   for (const h of [device.host, device.fallbackHost, device.zerotierIp]) {
     const clean = String(h || '').trim();
     if (clean && !raw.includes(clean)) raw.push(clean);
   }
+  const ctx = localCtx || getLocalSubnetContext();
   return raw
-    .map((host, idx) => Object.assign({ host, idx }, classifyHost(host, device, raw)))
+    .map((host, idx) => Object.assign({ host, idx }, classifyHost(host, device, raw, ctx)))
     .sort((a, b) => (a.rank - b.rank) || (a.idx - b.idx));
 }
 

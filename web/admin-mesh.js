@@ -62,12 +62,16 @@ function keyCore(pub) {
 
 function buildLocalAdminNodePayload() {
   const keyInfo = getKeyInfo();
-  const machine = guestEnv.detectNetworkAndMachine();
   let zt = null;
   try { zt = zerotier.getLocalStatus(); } catch { }
+  const configuredNwid = (zt && zt.networkId) || '';
+  const machine = guestEnv.detectNetworkAndMachine({ zerotierNetworkId: configuredNwid });
   const lan = (machine.lanIps || []).filter(Boolean);
   const tail = (machine.tailscaleIps || []).filter(Boolean);
-  const ztIp = (zt && zt.ip) || (machine.zerotierIps || [])[0] || '';
+  // 若已配置明确 ZeroTier 组号，严格仅上报该组号对应的 IP，绝不混用其它 ZeroTier 网络的 IP
+  const ztIp = configuredNwid
+    ? ((zt && zt.ip) || '')
+    : ((zt && zt.ip) || (machine.zerotierIps || [])[0] || '');
   const primaryIp = lan[0] || tail[0] || ztIp || '';
   const fallbackIp = [tail[0], lan[1], ztIp].find(ip => ip && ip !== primaryIp) || '';
   let endpoints = [];

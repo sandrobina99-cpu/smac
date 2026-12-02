@@ -219,6 +219,8 @@ function setDeviceAccountBinding(id, binding) {
     target.fallbackHost = fb && fb !== target.host ? fb : '';
   }
   if (binding.zerotierIp) target.zerotierIp = String(binding.zerotierIp).trim();
+  if (binding.zerotierNodeId) target.zerotierNodeId = String(binding.zerotierNodeId).trim();
+  if (binding.zerotierNetworkId) target.zerotierNetworkId = String(binding.zerotierNetworkId).trim();
   if (binding.sshUser) target.user = String(binding.sshUser).trim();
   if (binding.sshPort) target.port = Number(binding.sshPort) || 22;
   if (binding.os) target.os = String(binding.os).trim();
@@ -304,7 +306,11 @@ function chooseMergedAddresses(a, b) {
   const explicitZt = String(b.zerotierIp || a.zerotierIp || '').trim();
   const isZt = ip => (explicitZt && ip === explicitZt) || /^10\.(21|147|241|242|243|244)\./.test(ip);
 
-  const lan = all.find(isLan) || '';
+  const lanList = all.filter(isLan).sort((x, y) => {
+    const score = ip => (ip.startsWith('192.168.') ? 20 : 10) + (ip.endsWith('.1') ? 0 : 5);
+    return score(y) - score(x);
+  });
+  const lan = lanList[0] || '';
   const ts = all.find(isTs) || '';
   const zt = explicitZt || all.find(isZt) || '';
   const host = lan || String(a.host || b.host || ts || zt || all[0] || '').trim();
