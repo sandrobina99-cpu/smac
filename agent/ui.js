@@ -2243,8 +2243,23 @@
         stateEl.textContent = ready ? 'Claude 已就绪' : (current.claude ? 'Claude 未登录' : '未找到 Claude');
         stateEl.style.color = ready ? 'var(--green)' : 'var(--red)';
       } else if (state.backend === 'agy') {
-        const ready = Boolean(current.agy) && !current.agyAuthError;
-        stateEl.textContent = ready ? 'Antigravity 已就绪' : (current.agy ? 'Antigravity 未登录' : '未找到 Antigravity');
+        const agyModels = state.models && state.models.backend === 'agy' ? state.models : null;
+        const agyErr = agyModels ? (agyModels.error || '') : (current.agyAuthError || '');
+        const agyAcct = (agyModels && agyModels.activeAccount) || current.agyAccount || '';
+        const agyDesktop = (agyModels && agyModels.desktopAccount) || current.agyDesktopAccount || '';
+        const agyMismatch = Boolean((agyModels && agyModels.accountMismatch) || current.agyAccountMismatch);
+        const ready = Boolean(current.agy) && !agyErr;
+        if (ready) {
+          stateEl.textContent = agyAcct ? ('Antigravity · ' + agyAcct) : 'Antigravity 已就绪';
+          stateEl.title = agyMismatch
+            ? ('当前实际调用账号: ' + agyAcct + '（桌面端记录: ' + agyDesktop + '；如刚切换账号请在客机 Antigravity 内重新登录同步密钥链）')
+            : (agyAcct ? ('当前已同步 Antigravity 账号: ' + agyAcct) : 'Antigravity 已就绪');
+        } else {
+          stateEl.textContent = current.agy
+            ? (agyModels && agyModels.keyringTimeout ? 'Antigravity 代理/刷新超时' : 'Antigravity 未登录')
+            : '未找到 Antigravity';
+          stateEl.title = agyErr || '';
+        }
         stateEl.style.color = ready ? 'var(--green)' : 'var(--red)';
       } else if (state.backend === 'codex') {
         const ready = Boolean(current.codex) && !current.codexAuthError;
@@ -2795,10 +2810,14 @@
         refreshModelsBtn.disabled = true;
         refreshModelsBtn.classList.add('spinning');
         try {
-          const [info, models] = await Promise.all([
-            api('/api/info?refresh=1'),
-            api('/api/models?backend=' + encodeURIComponent(state.backend) + '&refresh=1')
-          ]);
+          const models = await api('/api/models?backend=' + encodeURIComponent(state.backend) + '&refresh=1');
+          const info = await api('/api/info');
+          if (state.backend === 'agy') {
+            info.agyAuthError = models.error || '';
+            info.agyAccount = models.activeAccount || '';
+            info.agyDesktopAccount = models.desktopAccount || '';
+            info.agyAccountMismatch = Boolean(models.accountMismatch);
+          }
           state.info = info;
           state.models = models;
           updateBackendChrome(info);
@@ -2811,7 +2830,8 @@
             toast(models.error, 'err');
           } else {
             setStatus('');
-            toast('已同步最新账号与模型（当前可用 ' + count + ' 个模型）');
+            const acctTag = state.backend === 'agy' && models.activeAccount ? ('（' + models.activeAccount + '）') : '';
+            toast('已同步最新账号' + acctTag + '与模型（当前可用 ' + count + ' 个模型）');
           }
           saveHistory();
         } catch (error) {

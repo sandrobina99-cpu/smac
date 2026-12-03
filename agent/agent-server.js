@@ -1221,13 +1221,131 @@ function listClaudeModels() {
 }
 
 const systemProxyCache = { at: 0, env: {} };
+let verifiedFallbackProxyEnv = null;
+
+function parseWinProxyServerUrl(rawText) {
+  const raw = String(rawText || '').trim();
+  if (!raw) { return ''; }
+  const mHttps = /https=([^;]+)/i.exec(raw);
+  const mHttp = /http=([^;]+)/i.exec(raw);
+  let hostPort = ((mHttps && mHttps[1]) || (mHttp && mHttp[1]) || raw.split(';')[0] || '').trim();
+  if (!hostPort) { return ''; }
+  if (!/^https?:\/\//i.test(hostPort)) { hostPort = 'http://' + hostPort; }
+  return hostPort;
+}
+
+function isLoopbackProxyUrl(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    const h = String(u.hostname || '').toLowerCase();
+    return (h === '127.0.0.1' || h === 'localhost' || h === '::1') && Number(u.port) > 0;
+  } catch {
+    return false;
+  }
+}
+
+function probeFirstListeningProxyUrl(urls) {
+  const unique = Array.from(new Set((urls || []).filter(isLoopbackProxyUrl)));
+  if (!unique.length) { return ''; }
+  const probeCode = [
+    "const net = require('net');",
+    'const list = JSON.parse(process.argv[1] || "[]");',
+    'Promise.all(list.map(raw => new Promise(resolve => {',
+    '  let u; try { u = new URL(raw); } catch { return resolve(""); }',
+    '  const host = u.hostname === "localhost" ? "127.0.0.1" : u.hostname;',
+    '  const port = Number(u.port);',
+    '  const s = net.connect({ host, port });',
+    '  let done = false;',
+    '  const fin = ok => { if (done) return; done = true; try { s.destroy(); } catch {} resolve(ok ? raw : ""); };',
+    '  s.setTimeout(220, () => fin(false));',
+    '  s.once("connect", () => fin(true));',
+    '  s.once("error", () => fin(false));',
+    '}))).then(res => { const hit = res.find(Boolean) || ""; if (hit) process.stdout.write(hit); });'
+  ].join('\n');
+  try {
+    const r = spawnSync(process.execPath, ['-e', probeCode, JSON.stringify(unique)], {
+      encoding: 'utf8',
+      timeout: 1800,
+      windowsHide: true
+    });
+    return String((r && r.stdout) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function canReachGoogleOAuthDirectly() {
+  const probeCode = [
+    "const tls = require('tls');",
+    'const s = tls.connect({ host: "oauth2.googleapis.com", port: 443, servername: "oauth2.googleapis.com" });',
+    'let done = false;',
+    'const fin = ok => { if (done) return; done = true; try { s.destroy(); } catch {} process.stdout.write(ok ? "OK" : ""); };',
+    's.setTimeout(1800, () => fin(false));',
+    's.once("secureConnect", () => fin(true));',
+    's.once("error", () => fin(false));'
+  ].join('\n');
+  try {
+    const r = spawnSync(process.execPath, ['-e', probeCode], {
+      encoding: 'utf8',
+      timeout: 2600,
+      windowsHide: true
+    });
+    return String((r && r.stdout) || '').trim() === 'OK';
+  } catch {
+    return false;
+  }
+}
+
+function detectFallbackLocalProxyEnv() {
+  const candidates = [];
+  try {
+    if (IS_WIN) {
+      const s = spawnSync('reg.exe', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings', '/v', 'ProxyServer'], {
+        encoding: 'utf8', timeout: 3000, windowsHide: true
+      });
+      const m = /ProxyServer\s+REG_\w+\s+(.+)/i.exec(String((s && s.stdout) || ''));
+      if (m && m[1]) {
+        const u = parseWinProxyServerUrl(m[1]);
+        if (isLoopbackProxyUrl(u)) { candidates.push(u); }
+      }
+    } else if (process.platform === 'darwin') {
+      const q = spawnSync('scutil', ['--proxy'], { encoding: 'utf8', timeout: 3000 });
+      const text = String((q && q.stdout) || '');
+      const getVal = key => {
+        const m = new RegExp('^\\s*' + key + '\\s*:\\s*(\\S+)', 'm').exec(text);
+        return m ? m[1].trim() : '';
+      };
+      if (getVal('HTTPSProxy') && getVal('HTTPSPort')) {
+        const u = 'http://' + getVal('HTTPSProxy') + ':' + getVal('HTTPSPort');
+        if (isLoopbackProxyUrl(u)) { candidates.push(u); }
+      }
+      if (getVal('HTTPProxy') && getVal('HTTPPort')) {
+        const u = 'http://' + getVal('HTTPProxy') + ':' + getVal('HTTPPort');
+        if (isLoopbackProxyUrl(u)) { candidates.push(u); }
+      }
+    }
+  } catch { }
+  [7897, 7890, 10809, 10808, 1087, 20171, 17890, 6152, 7891].forEach(port => {
+    candidates.push('http://127.0.0.1:' + port);
+  });
+  const hit = probeFirstListeningProxyUrl(candidates);
+  if (!hit) { return {}; }
+  return {
+    HTTP_PROXY: hit,
+    HTTPS_PROXY: hit,
+    http_proxy: hit,
+    https_proxy: hit
+  };
+}
 
 function detectSystemProxyEnv() {
   if (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy) {
     return {};
   }
   const now = Date.now();
-  if (now - systemProxyCache.at < 60000) { return systemProxyCache.env; }
+  if (now - systemProxyCache.at < 60000) {
+    return Object.keys(systemProxyCache.env).length ? systemProxyCache.env : (verifiedFallbackProxyEnv || {});
+  }
   const found = {};
   try {
     if (IS_WIN) {
@@ -1240,12 +1358,8 @@ function detectSystemProxyEnv() {
         });
         const m = /ProxyServer\s+REG_\w+\s+(.+)/i.exec(String(s.stdout || ''));
         if (m && m[1]) {
-          const raw = m[1].trim();
-          const mHttps = /https=([^;]+)/i.exec(raw);
-          const mHttp = /http=([^;]+)/i.exec(raw);
-          let hostPort = ((mHttps && mHttps[1]) || (mHttp && mHttp[1]) || raw.split(';')[0] || '').trim();
+          const hostPort = parseWinProxyServerUrl(m[1]);
           if (hostPort) {
-            if (!/^https?:\/\//i.test(hostPort)) { hostPort = 'http://' + hostPort; }
             found.HTTP_PROXY = hostPort;
             found.HTTPS_PROXY = hostPort;
             found.http_proxy = hostPort;
@@ -1272,29 +1386,102 @@ function detectSystemProxyEnv() {
       }
     }
   } catch { }
+  // If OS system proxy is disabled (e.g. Windows ProxyEnable=0 while Clash/Mihomo runs locally),
+  // check if a local loopback proxy is listening AND direct TLS to oauth2.googleapis.com fails.
+  if (!Object.keys(found).length) {
+    const fb = detectFallbackLocalProxyEnv();
+    if (fb.HTTPS_PROXY && !canReachGoogleOAuthDirectly()) {
+      Object.assign(found, fb);
+      verifiedFallbackProxyEnv = fb;
+    }
+  }
   systemProxyCache.at = now;
   systemProxyCache.env = found;
-  return found;
+  return Object.keys(found).length ? found : (verifiedFallbackProxyEnv || {});
+}
+
+function parseAgyLogMeta(rawLog) {
+  const text = String(rawLog || '');
+  let email = '';
+  const reApply = /applyAuthResult:\s*email=([^\s,;]+@[^\s,;]+)/g;
+  let m;
+  while ((m = reApply.exec(text)) !== null) {
+    if (m[1]) { email = m[1].trim(); }
+  }
+  const reOauth = /OAuth:\s*authenticated successfully as\s+([^\s,;]+@[^\s,;]+)/g;
+  while ((m = reOauth.exec(text)) !== null) {
+    if (m[1]) { email = m[1].trim(); }
+  }
+  const keyringTimeout = /keyringAuth:\s*timed out/i.test(text);
+  const keyringLoaded = /keyringAuth:\s*loaded token/i.test(text);
+  const keyringExpired = /keyringAuth:\s*loaded token[^\r\n]*expired=true/i.test(text);
+  const dialMatch = /dial tcp [^\r\n]+/i.exec(text);
+  return {
+    email,
+    keyringTimeout,
+    keyringLoaded,
+    keyringExpired,
+    dialError: dialMatch ? dialMatch[0].trim() : ''
+  };
+}
+
+function readLatestAgyCliLogMeta(home) {
+  const logFile = path.join(home, '.gemini', 'antigravity-cli', 'cli.log');
+  try {
+    const st = fs.statSync(logFile);
+    if (!st.isFile()) { return { email: '', mtimeMs: 0 }; }
+    const size = st.size;
+    const readBytes = Math.min(size, 64 * 1024);
+    const fd = fs.openSync(logFile, 'r');
+    let chunk = '';
+    try {
+      const buf = Buffer.alloc(readBytes);
+      fs.readSync(fd, buf, 0, readBytes, Math.max(0, size - readBytes));
+      chunk = buf.toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+    const meta = parseAgyLogMeta(chunk);
+    return { email: meta.email || '', mtimeMs: Math.round(st.mtimeMs || 0) };
+  } catch {
+    return { email: '', mtimeMs: 0 };
+  }
 }
 
 function detectAntigravityDesktopMeta() {
   const home = os.homedir();
   let desktopLoggedIn = false;
-  let accountHint = '';
-  const storageFile = IS_WIN
-    ? path.join(process.env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'Antigravity', 'app_storage.json')
+  let desktopEmail = '';
+  let appStorageMtime = 0;
+  let userScope = '';
+  let scopeMtime = 0;
+  const appDir = IS_WIN
+    ? path.join(process.env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'Antigravity')
     : (process.platform === 'darwin'
-      ? path.join(home, 'Library', 'Application Support', 'Antigravity', 'app_storage.json')
-      : path.join(home, '.config', 'Antigravity', 'app_storage.json'));
+      ? path.join(home, 'Library', 'Application Support', 'Antigravity')
+      : path.join(home, '.config', 'Antigravity'));
+  const storageFile = path.join(appDir, 'app_storage.json');
+  try {
+    const st = fs.statSync(storageFile);
+    if (st.isFile()) { appStorageMtime = Math.round(st.mtimeMs || 0); }
+  } catch { }
   const data = readJson(storageFile);
   if (data && typeof data === 'object') {
     const user = String(data['agy.onboarding.lastLoginUsername'] || '').trim();
     if (user) {
       desktopLoggedIn = true;
-      const at = user.indexOf('@');
-      accountHint = at > 2 ? (user.slice(0, 2) + '***' + user.slice(at)) : user;
+      desktopEmail = user;
     }
   }
+  const scopeFile = path.join(appDir, 'credential-user-scope');
+  try {
+    const st = fs.statSync(scopeFile);
+    if (st.isFile()) {
+      scopeMtime = Math.round(st.mtimeMs || 0);
+      userScope = fs.readFileSync(scopeFile, 'utf8').trim();
+      if (userScope) { desktopLoggedIn = true; }
+    }
+  } catch { }
   if (!desktopLoggedIn) {
     try {
       if (fs.statSync(path.join(home, '.gemini', 'antigravity', 'antigravity_state.pbtxt')).isFile()) {
@@ -1302,7 +1489,17 @@ function detectAntigravityDesktopMeta() {
       }
     } catch { }
   }
-  return { desktopLoggedIn, accountHint };
+  const cliLogMeta = readLatestAgyCliLogMeta(home);
+  const fingerprint = [userScope, desktopEmail, appStorageMtime, scopeMtime].join('|');
+  return {
+    desktopLoggedIn,
+    desktopEmail,
+    lastCliEmail: cliLogMeta.email || '',
+    cliLogMtime: cliLogMeta.mtimeMs || 0,
+    userScope,
+    fingerprint,
+    accountHint: desktopEmail || cliLogMeta.email || ''
+  };
 }
 
 function cleanAgyEnv(extra) {
@@ -1334,7 +1531,7 @@ function cleanAgyEnv(extra) {
   return env;
 }
 
-function runMacAquaAgyModels(exe, env) {
+function runMacAquaAgyModels(exe, env, logFile) {
   if (process.platform !== 'darwin') { return null; }
   const id = crypto.randomBytes(4).toString('hex');
   const base = path.join(os.tmpdir(), 'smac-agy-m-' + id);
@@ -1355,7 +1552,8 @@ function runMacAquaAgyModels(exe, env) {
     for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'GEMINI_API_KEY', 'GOOGLE_GEMINI_BASE_URL']) {
       if (env[k]) { envLines.push('export ' + k + '=' + JSON.stringify(String(env[k]))); }
     }
-    envLines.push(JSON.stringify(exe) + ' models > ' + JSON.stringify(outFile) + ' 2>&1');
+    const logPart = logFile ? (' --log-file ' + JSON.stringify(logFile)) : '';
+    envLines.push(JSON.stringify(exe) + logPart + ' models > ' + JSON.stringify(outFile) + ' 2>&1');
     envLines.push('echo DONE > ' + JSON.stringify(doneFile));
     fs.writeFileSync(shFile, envLines.join('\n') + '\n', { mode: 0o700 });
     const plist = [
@@ -1372,7 +1570,7 @@ function runMacAquaAgyModels(exe, env) {
     spawnSync('launchctl', ['bootout', 'gui/' + uid + '/' + label], { timeout: 5000 });
     const boot = spawnSync('launchctl', ['bootstrap', 'gui/' + uid, plistFile], { timeout: 8000 });
     if (boot.status !== 0) { return null; }
-    const deadline = Date.now() + 16000;
+    const deadline = Date.now() + 18000;
     while (Date.now() < deadline) {
       if (fs.existsSync(doneFile)) { break; }
       spawnSync('/bin/sleep', ['0.4'], { timeout: 2000 });
@@ -1408,38 +1606,18 @@ function parseAgyModelsText(rawText) {
   return { unique: Array.from(new Set(models)), modelLabels, errLine };
 }
 
-function listAgyModels(forceRefresh) {
-  const now = Date.now();
-  if (!forceRefresh && agyModelsCache.data && now - agyModelsCache.at < 60 * 1000) { return agyModelsCache.data; }
-  const desktopMeta = detectAntigravityDesktopMeta();
-  const empty = {
-    backend: 'agy', active: 'agy', defaultProvider: 'agy', defaultModel: '',
-    providers: [{ id: 'agy', label: 'Gemini · Antigravity', models: [], active: true }],
-    modelLabels: {},
-    reasoning: {}
-  };
-  const exe = findAgy();
-  if (!exe) {
-    empty.missing = true;
-    empty.error = '客机尚未安装 Gemini / Antigravity CLI。';
-    agyModelsCache.at = now;
-    agyModelsCache.data = empty;
-    return empty;
-  }
-  const creds = loadCredentials().agy;
-  const extraEnv = {};
-  if (creds.apiKey) { extraEnv.GEMINI_API_KEY = creds.apiKey; }
-  if (creds.baseUrl) { extraEnv.GOOGLE_GEMINI_BASE_URL = creds.baseUrl; }
-  const env = cleanAgyEnv(extraEnv);
-
+function runAgyModelsOnce(exe, env, timeoutMs) {
+  const waitMs = Math.max(8000, Number(timeoutMs) || 25000);
+  const tmpLog = path.join(os.tmpdir(), 'smac-agy-log-' + crypto.randomBytes(4).toString('hex') + '.log');
   let stdout = '';
   let stderr = '';
   let exitCode = 0;
+  let logText = '';
   try {
-    const spec = executableSpec(exe, ['models']);
-    const result = spawnSync(spec.command, spec.args, {
+    let spec = executableSpec(exe, ['--log-file', tmpLog, 'models']);
+    let result = spawnSync(spec.command, spec.args, {
       env,
-      timeout: 25000,
+      timeout: waitMs,
       windowsHide: true,
       windowsVerbatimArguments: Boolean(spec.windowsVerbatimArguments),
       encoding: 'utf8',
@@ -1448,47 +1626,163 @@ function listAgyModels(forceRefresh) {
     stdout = String((result && result.stdout) || '');
     stderr = String((result && result.stderr) || '');
     exitCode = result && typeof result.status === 'number' ? result.status : 0;
-  } catch {
-    empty.error = '无法读取 Antigravity 模型目录';
+    if (/flag provided but not defined:.*log-file/i.test(stderr + '\n' + stdout)) {
+      spec = executableSpec(exe, ['models']);
+      result = spawnSync(spec.command, spec.args, {
+        env,
+        timeout: waitMs,
+        windowsHide: true,
+        windowsVerbatimArguments: Boolean(spec.windowsVerbatimArguments),
+        encoding: 'utf8',
+        maxBuffer: 8 * 1024 * 1024
+      });
+      stdout = String((result && result.stdout) || '');
+      stderr = String((result && result.stderr) || '');
+      exitCode = result && typeof result.status === 'number' ? result.status : 0;
+    }
+    try { if (fs.existsSync(tmpLog)) { logText = fs.readFileSync(tmpLog, 'utf8'); } } catch { }
+    let parsed = parseAgyModelsText(stdout);
+    // Defense-in-depth on macOS: if agent-server fell back to non-Aqua nohup and
+    // Keychain access returned exit status 36, probe inside the user's Aqua session.
+    if (!parsed.unique.length && process.platform === 'darwin' && /exit status 36|sign in|keyring/i.test(stderr + '\n' + stdout)) {
+      try { fs.rmSync(tmpLog, { force: true }); } catch { }
+      const aquaOut = runMacAquaAgyModels(exe, env, tmpLog);
+      if (aquaOut) {
+        parsed = parseAgyModelsText(aquaOut);
+        if (!parsed.unique.length && !stderr) { stderr = aquaOut; }
+        try { if (fs.existsSync(tmpLog)) { logText = fs.readFileSync(tmpLog, 'utf8'); } } catch { }
+      }
+    }
+    return { parsed, stdout, stderr, exitCode, logText, logMeta: parseAgyLogMeta(logText) };
+  } finally {
+    try { fs.rmSync(tmpLog, { force: true }); } catch { }
+  }
+}
+
+function listAgyModels(forceRefresh) {
+  const now = Date.now();
+  const desktopMeta = detectAntigravityDesktopMeta();
+  const fpChanged = Boolean(agyModelsCache.fingerprint && agyModelsCache.fingerprint !== desktopMeta.fingerprint);
+  if (!forceRefresh && !fpChanged && agyModelsCache.data && now - agyModelsCache.at < 60 * 1000) {
+    return agyModelsCache.data;
+  }
+  if (forceRefresh) {
+    systemProxyCache.at = 0;
+  }
+  const empty = {
+    backend: 'agy', active: 'agy', defaultProvider: 'agy', defaultModel: '',
+    providers: [{ id: 'agy', label: 'Gemini · Antigravity', models: [], active: true }],
+    modelLabels: {},
+    reasoning: {},
+    activeAccount: '',
+    desktopAccount: desktopMeta.desktopEmail || '',
+    accountHint: desktopMeta.accountHint || '',
+    accountMismatch: false,
+    usedProxy: ''
+  };
+  const exe = findAgy();
+  if (!exe) {
+    empty.missing = true;
+    empty.error = '客机尚未安装 Gemini / Antigravity CLI。';
     agyModelsCache.at = now;
+    agyModelsCache.fingerprint = desktopMeta.fingerprint;
     agyModelsCache.data = empty;
     return empty;
   }
-  let parsed = parseAgyModelsText(stdout);
-  // Defense-in-depth on macOS: if agent-server fell back to non-Aqua nohup and
-  // Keychain access returned exit status 36, probe inside the user's Aqua session.
-  if (!parsed.unique.length && process.platform === 'darwin' && /exit status 36|sign in|keyring/i.test(stderr + '\n' + stdout)) {
-    const aquaOut = runMacAquaAgyModels(exe, env);
-    if (aquaOut) {
-      parsed = parseAgyModelsText(aquaOut);
-      if (!parsed.unique.length && !stderr) { stderr = aquaOut; }
+  const creds = loadCredentials().agy;
+  const extraEnv = {};
+  if (creds.apiKey) { extraEnv.GEMINI_API_KEY = creds.apiKey; }
+  if (creds.baseUrl) { extraEnv.GOOGLE_GEMINI_BASE_URL = creds.baseUrl; }
+  let env = cleanAgyEnv(extraEnv);
+  let usedProxy = env.HTTPS_PROXY || env.HTTP_PROXY || env.https_proxy || env.http_proxy || '';
+
+  const candidateFallback = !usedProxy ? detectFallbackLocalProxyEnv() : {};
+  const hasCandidateFallback = Boolean(candidateFallback.HTTPS_PROXY || candidateFallback.HTTP_PROXY);
+
+  let run;
+  try {
+    run = runAgyModelsOnce(exe, env, hasCandidateFallback ? 12000 : 25000);
+  } catch {
+    empty.error = '无法读取 Antigravity 模型目录';
+    agyModelsCache.at = now;
+    agyModelsCache.fingerprint = desktopMeta.fingerprint;
+    agyModelsCache.data = empty;
+    return empty;
+  }
+
+  // Fallback: when system proxy toggle is off (ProxyEnable=0) or TUN isn't intercepting
+  // googleapis.com, auto-retry via an actively listening local loopback proxy (e.g. 127.0.0.1:7897)
+  // whenever the direct probe returns 0 models. Remember it for subsequent agy turns too.
+  if (!run.parsed.unique.length && !usedProxy && hasCandidateFallback) {
+    const retryEnv = cleanAgyEnv(Object.assign({}, extraEnv, candidateFallback));
+    try {
+      const retryRun = runAgyModelsOnce(exe, retryEnv, 25000);
+      if (retryRun.parsed.unique.length) {
+        run = retryRun;
+        env = retryEnv;
+        verifiedFallbackProxyEnv = candidateFallback;
+        usedProxy = candidateFallback.HTTPS_PROXY || candidateFallback.HTTP_PROXY || '';
+        log('agy auto-detected working local proxy fallback: ' + usedProxy);
+      }
+    } catch { }
+  } else if (!run.parsed.unique.length && verifiedFallbackProxyEnv && usedProxy === (verifiedFallbackProxyEnv.HTTPS_PROXY || verifiedFallbackProxyEnv.HTTP_PROXY)) {
+    // Previously cached fallback proxy stopped working; clear it and re-probe once.
+    verifiedFallbackProxyEnv = null;
+    const fbProxy = detectFallbackLocalProxyEnv();
+    if (fbProxy.HTTPS_PROXY && fbProxy.HTTPS_PROXY !== usedProxy) {
+      try {
+        const retryRun = runAgyModelsOnce(exe, cleanAgyEnv(Object.assign({}, extraEnv, fbProxy)));
+        if (retryRun.parsed.unique.length || retryRun.logMeta.email) {
+          run = retryRun;
+          verifiedFallbackProxyEnv = fbProxy;
+          usedProxy = fbProxy.HTTPS_PROXY;
+        }
+      } catch { }
     }
   }
-  const { unique, modelLabels } = parsed;
+
+  const { unique, modelLabels } = run.parsed;
+  const logMeta = run.logMeta || {};
+  const activeAccount = logMeta.email || (unique.length && creds.apiKey ? 'API Key' : '');
+  const desktopAccount = desktopMeta.desktopEmail || '';
+  const accountMismatch = Boolean(logMeta.email && desktopAccount && logMeta.email.toLowerCase() !== desktopAccount.toLowerCase());
+  const accountHint = activeAccount || desktopAccount || desktopMeta.lastCliEmail || '';
   const reasoning = {};
   unique.forEach(slug => {
     reasoning[slug] = { levels: ['low', 'medium', 'high', 'xhigh', 'max'], defaultLevel: '', fast: false };
   });
   let errText = '';
   if (!unique.length) {
-    const errLine = parsed.errLine
-      || stderr.split(/\r?\n/).map(s => s.trim()).filter(s => s && !/^fetching/i.test(s)).pop()
+    const errLine = run.parsed.errLine
+      || run.stderr.split(/\r?\n/).map(s => s.trim()).filter(s => s && !/^fetching/i.test(s)).pop()
       || '';
-    if (desktopMeta.desktopLoggedIn && /sign in|not logged/i.test(errLine)) {
-      errText = '客机 Antigravity 桌面端已登录' + (desktopMeta.accountHint ? '（' + desktopMeta.accountHint + '）' : '')
-        + '，但 agy 刷新令牌或拉取模型失败（请检查客机代理/外网连通性，或在客机打开一次 Antigravity 后点刷新）。';
+    if (logMeta.keyringTimeout) {
+      errText = '客机 Antigravity 刷新登录令牌超时（无法连上 oauth2.googleapis.com'
+        + (usedProxy ? '，当前代理 ' + usedProxy : '，未检测到可用系统或本地代理')
+        + '），请检查客机代理节点连通性后点「刷新」。';
+    } else if (desktopMeta.desktopLoggedIn && /sign in|not logged/i.test(errLine)) {
+      errText = '客机 Antigravity 桌面端记录' + (desktopAccount ? '（' + desktopAccount + '）' : '已登录')
+        + '，但 agy 未获取到有效密钥链令牌（请检查客机代理连通性，或在客机 Antigravity 桌面端重新登录/切号后点「刷新」）。';
     } else if (/sign in|not logged/i.test(errLine)) {
       errText = '客机 Antigravity CLI 尚未登录（请在客机登录 Antigravity 桌面端或 CLI，或在控制台绑定 GEMINI_API_KEY）。';
     } else {
-      errText = errLine || ('远端 agy 没有返回模型列表（退出码 ' + exitCode + '）。');
+      errText = errLine || ('远端 agy 没有返回模型列表（退出码 ' + run.exitCode + '）。');
     }
   }
-  const provLabel = 'Gemini · Antigravity'
-    + (unique.length
-      ? (desktopMeta.desktopLoggedIn
-        ? ('（已同步桌面端订阅' + (desktopMeta.accountHint ? ' · ' + desktopMeta.accountHint : '') + '）')
-        : '（已登录订阅）')
-      : '');
+  let provLabel = 'Gemini · Antigravity';
+  if (unique.length) {
+    if (logMeta.email && accountMismatch) {
+      provLabel += '（当前调用: ' + logMeta.email + ' · 桌面端记录: ' + desktopAccount + '）';
+    } else if (logMeta.email) {
+      provLabel += '（' + logMeta.email + '）';
+    } else if (creds.apiKey) {
+      provLabel += '（API Key）';
+    } else if (desktopAccount) {
+      provLabel += '（' + desktopAccount + '）';
+    } else {
+      provLabel += '（已登录订阅）';
+    }
+  }
   const payload = {
     backend: 'agy',
     active: 'agy',
@@ -1496,11 +1790,18 @@ function listAgyModels(forceRefresh) {
     defaultModel: unique[0] || '',
     missing: false,
     error: errText,
+    activeAccount,
+    desktopAccount,
+    accountHint,
+    accountMismatch,
+    usedProxy,
+    keyringTimeout: Boolean(logMeta.keyringTimeout),
     providers: [{ id: 'agy', label: provLabel, models: unique, active: true }],
     modelLabels,
     reasoning
   };
   agyModelsCache.at = now;
+  agyModelsCache.fingerprint = desktopMeta.fingerprint;
   agyModelsCache.data = payload;
   return payload;
 }
@@ -3753,7 +4054,11 @@ function startAgyTurn(options) {
   const creds = loadCredentials().agy;
 
   let model = String(body.model || config.model || '').trim().slice(0, 160);
-  if (!model) { model = listAgyModels().defaultModel || ''; }
+  const agyMetaNow = detectAntigravityDesktopMeta();
+  if (!model || !agyModelsCache.data || (agyModelsCache.fingerprint && agyModelsCache.fingerprint !== agyMetaNow.fingerprint)) {
+    const probed = listAgyModels(false);
+    if (!model) { model = probed.defaultModel || ''; }
+  }
   const sessionName = sanitizeSession(body.sessionName);
   const sessionId = agySessionFor(sessionName);
   const id = newTurnId();
@@ -5034,6 +5339,10 @@ async function handle(req, res) {
       codexAuthError: codexPrepared.error || '',
       claudeAuthError: claudeState.error || '',
       agyAuthError: agyState.error || '',
+      agyAccount: backend === 'agy' ? (models.activeAccount || '') : ((agyModelsCache.data && agyModelsCache.data.activeAccount) || ''),
+      agyDesktopAccount: backend === 'agy' ? (models.desktopAccount || '') : ((agyModelsCache.data && agyModelsCache.data.desktopAccount) || ''),
+      agyAccountMismatch: backend === 'agy' ? Boolean(models.accountMismatch) : Boolean(agyModelsCache.data && agyModelsCache.data.accountMismatch),
+      agyProxy: backend === 'agy' ? (models.usedProxy || '') : ((agyModelsCache.data && agyModelsCache.data.usedProxy) || ''),
       bound: credentialStatus(),
       busy: Boolean(turn && turn.status === 'running'),
       turn: publicTurn(),
@@ -5052,6 +5361,7 @@ async function handle(req, res) {
       return;
     }
     if (refresh) {
+      systemProxyCache.at = 0;
       codexModelsCache.at = 0;
       agyModelsCache.at = 0;
       workbuddyModelsCache.at = 0;

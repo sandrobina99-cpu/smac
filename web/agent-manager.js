@@ -1223,25 +1223,38 @@ async function modelsForDevice(deviceId, backend) {
     models.forEach(slug => {
       reasoning[slug] = { levels: ['low', 'medium', 'high', 'xhigh', 'max'], defaultLevel: '', fast: false };
     });
-    const accountHint = String(payload.accountHint || '').trim();
+    const activeAccount = String(payload.activeAccount || '').trim();
+    const desktopAccount = String(payload.desktopAccount || '').trim();
+    const accountMismatch = Boolean(payload.accountMismatch);
+    const accountHint = activeAccount || String(payload.accountHint || '').trim() || desktopAccount;
     const desktopLoggedIn = Boolean(payload.desktopLoggedIn);
     let errText = '';
     if (!models.length && !payload.missing) {
-      if (desktopLoggedIn && /sign in|not logged/i.test(String(payload.error || ''))) {
-        errText = '客机 Antigravity 桌面端已登录' + (accountHint ? '（' + accountHint + '）' : '')
-          + '，但 agy 刷新令牌或拉取模型失败（请检查客机代理/外网连通性，或在客机打开一次 Antigravity 后点「刷新」）。';
+      if (payload.keyringTimeout) {
+        errText = '客机 Antigravity 刷新登录令牌超时（无法连上 oauth2.googleapis.com'
+          + (payload.usedProxy ? '，代理 ' + payload.usedProxy : '，未检测到可用代理')
+          + '），请检查客机代理连通性后点「刷新」。';
+      } else if (desktopLoggedIn && /sign in|not logged/i.test(String(payload.error || ''))) {
+        errText = '客机 Antigravity 桌面端记录' + (desktopAccount ? '（' + desktopAccount + '）' : '已登录')
+          + '，但 agy 未获取到有效密钥链令牌（请检查客机代理/外网连通性，或在客机 Antigravity 重新登录/切号后点「刷新」）。';
       } else if (/sign in|not logged/i.test(String(payload.error || ''))) {
         errText = '客机 Antigravity 尚未登录（请在客机登录 Antigravity 桌面端或 CLI，或在下方绑定 GEMINI_API_KEY）。';
       } else {
         errText = payload.error || '远端 agy 没有返回模型列表（可能尚未登录或网络受限）。';
       }
     }
-    const provLabel = 'Gemini · Antigravity'
-      + (models.length
-        ? (desktopLoggedIn
-          ? ('（已同步桌面端订阅' + (accountHint ? ' · ' + accountHint : '') + '）')
-          : '（已登录订阅）')
-        : '');
+    let provLabel = 'Gemini · Antigravity';
+    if (models.length) {
+      if (activeAccount && accountMismatch) {
+        provLabel += '（当前调用: ' + activeAccount + ' · 桌面端记录: ' + desktopAccount + '）';
+      } else if (activeAccount) {
+        provLabel += '（' + activeAccount + '）';
+      } else if (desktopLoggedIn) {
+        provLabel += '（已同步桌面端订阅' + (accountHint ? ' · ' + accountHint : '') + '）';
+      } else {
+        provLabel += '（已登录订阅）';
+      }
+    }
     return {
       backend: 'agy',
       active: 'agy',
@@ -1250,7 +1263,11 @@ async function modelsForDevice(deviceId, backend) {
       missing: Boolean(payload.missing),
       desktopInstalled: Boolean(payload.desktopInstalled),
       desktopLoggedIn,
+      activeAccount,
+      desktopAccount,
       accountHint,
+      accountMismatch,
+      usedProxy: String(payload.usedProxy || ''),
       autoSyncedCli,
       error: errText,
       providers: [{ id: 'agy', label: provLabel, models, active: true }],

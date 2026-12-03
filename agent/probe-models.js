@@ -339,6 +339,110 @@ function findAgyExe() {
   return '';
 }
 
+function parseWinProxyServerUrl(rawText) {
+  const raw = String(rawText || '').trim();
+  if (!raw) return '';
+  const mHttps = /https=([^;]+)/i.exec(raw);
+  const mHttp = /http=([^;]+)/i.exec(raw);
+  let hp = ((mHttps && mHttps[1]) || (mHttp && mHttp[1]) || raw.split(';')[0] || '').trim();
+  if (!hp) return '';
+  if (!/^https?:\/\//i.test(hp)) hp = 'http://' + hp;
+  return hp;
+}
+
+function isLoopbackProxyUrl(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    const h = String(u.hostname || '').toLowerCase();
+    return (h === '127.0.0.1' || h === 'localhost' || h === '::1') && Number(u.port) > 0;
+  } catch {
+    return false;
+  }
+}
+
+function probeFirstListeningProxyUrl(urls) {
+  const unique = Array.from(new Set((urls || []).filter(isLoopbackProxyUrl)));
+  if (!unique.length) return '';
+  const probeCode = [
+    "const net = require('net');",
+    'const list = JSON.parse(process.argv[1] || "[]");',
+    'Promise.all(list.map(raw => new Promise(resolve => {',
+    '  let u; try { u = new URL(raw); } catch { return resolve(""); }',
+    '  const host = u.hostname === "localhost" ? "127.0.0.1" : u.hostname;',
+    '  const port = Number(u.port);',
+    '  const s = net.connect({ host, port });',
+    '  let done = false;',
+    '  const fin = ok => { if (done) return; done = true; try { s.destroy(); } catch {} resolve(ok ? raw : ""); };',
+    '  s.setTimeout(220, () => fin(false));',
+    '  s.once("connect", () => fin(true));',
+    '  s.once("error", () => fin(false));',
+    '}))).then(res => { const hit = res.find(Boolean) || ""; if (hit) process.stdout.write(hit); });'
+  ].join('\n');
+  try {
+    const r = spawnSync(process.execPath, ['-e', probeCode, JSON.stringify(unique)], {
+      encoding: 'utf8', timeout: 1800, windowsHide: true
+    });
+    return String((r && r.stdout) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function canReachGoogleOAuthDirectly() {
+  const probeCode = [
+    "const tls = require('tls');",
+    'const s = tls.connect({ host: "oauth2.googleapis.com", port: 443, servername: "oauth2.googleapis.com" });',
+    'let done = false;',
+    'const fin = ok => { if (done) return; done = true; try { s.destroy(); } catch {} process.stdout.write(ok ? "OK" : ""); };',
+    's.setTimeout(1800, () => fin(false));',
+    's.once("secureConnect", () => fin(true));',
+    's.once("error", () => fin(false));'
+  ].join('\n');
+  try {
+    const r = spawnSync(process.execPath, ['-e', probeCode], {
+      encoding: 'utf8', timeout: 2600, windowsHide: true
+    });
+    return String((r && r.stdout) || '').trim() === 'OK';
+  } catch {
+    return false;
+  }
+}
+
+function detectFallbackLocalProxyEnv() {
+  const candidates = [];
+  try {
+    if (IS_WIN) {
+      const s = spawnSync('reg.exe', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings', '/v', 'ProxyServer'], {
+        encoding: 'utf8', timeout: 3000, windowsHide: true
+      });
+      const m = /ProxyServer\s+REG_\w+\s+(.+)/i.exec(String((s && s.stdout) || ''));
+      if (m && m[1]) {
+        const u = parseWinProxyServerUrl(m[1]);
+        if (isLoopbackProxyUrl(u)) candidates.push(u);
+      }
+    } else if (IS_MAC) {
+      const q = spawnSync('scutil', ['--proxy'], { encoding: 'utf8', timeout: 3000 });
+      const text = String((q && q.stdout) || '');
+      const getVal = key => {
+        const m = new RegExp('^\\s*' + key + '\\s*:\\s*(\\S+)', 'm').exec(text);
+        return m ? m[1].trim() : '';
+      };
+      if (getVal('HTTPSProxy') && getVal('HTTPSPort')) {
+        const u = 'http://' + getVal('HTTPSProxy') + ':' + getVal('HTTPSPort');
+        if (isLoopbackProxyUrl(u)) candidates.push(u);
+      }
+      if (getVal('HTTPProxy') && getVal('HTTPPort')) {
+        const u = 'http://' + getVal('HTTPProxy') + ':' + getVal('HTTPPort');
+        if (isLoopbackProxyUrl(u)) candidates.push(u);
+      }
+    }
+  } catch { }
+  [7897, 7890, 10809, 10808, 1087, 20171, 17890, 6152, 7891].forEach(p => candidates.push('http://127.0.0.1:' + p));
+  const hit = probeFirstListeningProxyUrl(candidates);
+  if (!hit) return {};
+  return { HTTP_PROXY: hit, HTTPS_PROXY: hit, http_proxy: hit, https_proxy: hit };
+}
+
 function detectSystemProxyEnv() {
   if (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy) {
     return {};
@@ -355,12 +459,8 @@ function detectSystemProxyEnv() {
         });
         const m = /ProxyServer\s+REG_\w+\s+(.+)/i.exec(String(s.stdout || ''));
         if (m && m[1]) {
-          const raw = m[1].trim();
-          const mHttps = /https=([^;]+)/i.exec(raw);
-          const mHttp = /http=([^;]+)/i.exec(raw);
-          let hp = ((mHttps && mHttps[1]) || (mHttp && mHttp[1]) || raw.split(';')[0] || '').trim();
+          const hp = parseWinProxyServerUrl(m[1]);
           if (hp) {
-            if (!/^https?:\/\//i.test(hp)) hp = 'http://' + hp;
             found.HTTP_PROXY = hp;
             found.HTTPS_PROXY = hp;
             found.http_proxy = hp;
@@ -387,7 +487,30 @@ function detectSystemProxyEnv() {
       }
     }
   } catch { }
+  if (!Object.keys(found).length) {
+    const fb = detectFallbackLocalProxyEnv();
+    if (fb.HTTPS_PROXY && !canReachGoogleOAuthDirectly()) {
+      Object.assign(found, fb);
+    }
+  }
   return found;
+}
+
+function parseAgyLogMeta(rawLog) {
+  const text = String(rawLog || '');
+  let email = '';
+  const reApply = /applyAuthResult:\s*email=([^\s,;]+@[^\s,;]+)/g;
+  let m;
+  while ((m = reApply.exec(text)) !== null) {
+    if (m[1]) email = m[1].trim();
+  }
+  const reOauth = /OAuth:\s*authenticated successfully as\s+([^\s,;]+@[^\s,;]+)/g;
+  while ((m = reOauth.exec(text)) !== null) {
+    if (m[1]) email = m[1].trim();
+  }
+  const keyringTimeout = /keyringAuth:\s*timed out/i.test(text);
+  const keyringLoaded = /keyringAuth:\s*loaded token/i.test(text);
+  return { email, keyringTimeout, keyringLoaded };
 }
 
 function detectAgyDesktopMeta() {
@@ -398,24 +521,28 @@ function detectAgyDesktopMeta() {
       ? (fs.existsSync('/Applications/Antigravity.app') || fs.existsSync(path.join(HOME, 'Applications', 'Antigravity.app')))
       : false);
   let desktopLoggedIn = false;
-  let accountHint = '';
-  const storageFile = IS_WIN
-    ? path.join(process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming'), 'Antigravity', 'app_storage.json')
+  let desktopEmail = '';
+  const appDir = IS_WIN
+    ? path.join(process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming'), 'Antigravity')
     : (IS_MAC
-      ? path.join(HOME, 'Library', 'Application Support', 'Antigravity', 'app_storage.json')
-      : path.join(HOME, '.config', 'Antigravity', 'app_storage.json'));
-  const data = readJson(storageFile);
+      ? path.join(HOME, 'Library', 'Application Support', 'Antigravity')
+      : path.join(HOME, '.config', 'Antigravity'));
+  const data = readJson(path.join(appDir, 'app_storage.json'));
   if (data && typeof data === 'object') {
     const u = String(data['agy.onboarding.lastLoginUsername'] || '').trim();
     if (u) {
       desktopLoggedIn = true;
-      accountHint = maskEmail(u);
+      desktopEmail = u;
     }
   }
+  try {
+    const scope = fs.readFileSync(path.join(appDir, 'credential-user-scope'), 'utf8').trim();
+    if (scope) desktopLoggedIn = true;
+  } catch { }
   if (!desktopLoggedIn && fs.existsSync(path.join(HOME, '.gemini', 'antigravity', 'antigravity_state.pbtxt'))) {
     desktopLoggedIn = true;
   }
-  return { desktopInstalled, desktopLoggedIn, accountHint };
+  return { desktopInstalled, desktopLoggedIn, desktopEmail, accountHint: desktopEmail };
 }
 
 function parseAgyOutput(rawText) {
@@ -436,15 +563,19 @@ function parseAgyOutput(rawText) {
   return { models: Array.from(new Set(models)), modelLabels, error: errLine };
 }
 
-function runAgyModelsInteractive(exe, proxyEnv) {
+function runAgyModelsInteractive(exe, proxyEnv, maxWaitSec) {
+  const waitSec = Math.max(10, Number(maxWaitSec) || 20);
+  const pollIters = Math.ceil((waitSec * 1000) / 400);
   if (IS_WIN) {
     const dir = path.join(HOME, '.smac-agent');
     fs.mkdirSync(dir, { recursive: true });
     const tag = crypto.randomBytes(3).toString('hex');
     const outFile = path.join(dir, 'agy-m-' + tag + '.tmp');
+    const logFile = path.join(dir, 'agy-log-' + tag + '.log');
     const cmdFile = path.join(dir, 'run-agy-m-' + tag + '.cmd');
     const vbsFile = path.join(dir, 'run-agy-m-' + tag + '.vbs');
     let raw = '';
+    let logText = '';
     try {
       const lines = [
         '@echo off',
@@ -454,38 +585,44 @@ function runAgyModelsInteractive(exe, proxyEnv) {
       ];
       if (proxyEnv.HTTP_PROXY) lines.push('set HTTP_PROXY=' + proxyEnv.HTTP_PROXY);
       if (proxyEnv.HTTPS_PROXY) lines.push('set HTTPS_PROXY=' + proxyEnv.HTTPS_PROXY);
-      lines.push('"' + exe + '" models > "' + outFile + '" 2>&1');
+      lines.push('"' + exe + '" --log-file "' + logFile + '" models > "' + outFile + '" 2>&1');
       fs.writeFileSync(cmdFile, lines.join('\r\n') + '\r\n', 'utf8');
       const vbs = 'CreateObject("WScript.Shell").Run """" & CreateObject("Scripting.FileSystemObject").GetParentFolderName(WScript.ScriptFullName) & "\\' + path.basename(cmdFile) + '""", 0, True';
       fs.writeFileSync(vbsFile, vbs, 'ascii');
       const ps = [
         "$ErrorActionPreference='SilentlyContinue'",
-        "$tn = 'SmacAgyModels'; $uid = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name",
+        "$tn = 'SmacAgyModels_" + tag + "'; $uid = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name",
         "$act = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument ('\"' + '" + vbsFile.replace(/'/g, "''") + "' + '\"')",
         "$pri = New-ScheduledTaskPrincipal -UserId $uid -LogonType Interactive -RunLevel Limited",
         "$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Hidden",
         "Register-ScheduledTask -TaskName $tn -Action $act -Principal $pri -Settings $set -Force | Out-Null",
         "Start-ScheduledTask -TaskName $tn",
-        "for ($i = 0; $i -lt 40; $i++) { Start-Sleep -Milliseconds 400; if ((Get-ScheduledTask -TaskName $tn).State -ne 'Running') { break } }",
+        "for ($i = 0; $i -lt " + pollIters + "; $i++) { Start-Sleep -Milliseconds 400; if ((Get-ScheduledTask -TaskName $tn).State -ne 'Running') { break } }",
+        "if ((Get-ScheduledTask -TaskName $tn).State -eq 'Running') { Stop-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue | Out-Null }",
         "Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue | Out-Null"
       ].join('\n');
       spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], {
-        encoding: 'utf8', timeout: 25000, windowsHide: true
+        encoding: 'utf8', timeout: (waitSec + 8) * 1000, windowsHide: true
       });
       if (fs.existsSync(outFile)) raw = fs.readFileSync(outFile, 'utf8');
+      if (fs.existsSync(logFile)) logText = fs.readFileSync(logFile, 'utf8');
     } catch { }
     finally {
-      for (const f of [outFile, cmdFile, vbsFile]) {
+      for (const f of [outFile, logFile, cmdFile, vbsFile]) {
         try { fs.rmSync(f, { force: true }); } catch { }
       }
     }
-    if (!raw) {
+    if (!raw || /flag provided but not defined:.*log-file/i.test(raw)) {
       const env = Object.assign({}, process.env, proxyEnv, { NO_COLOR: '1' });
       delete env.SSH_CONNECTION; delete env.SSH_CLIENT; delete env.SSH_TTY;
-      const r = spawnSync(exe, ['models'], { env, encoding: 'utf8', timeout: 20000, windowsHide: true });
+      const directLog = path.join(os.tmpdir(), 'smac-agy-dlog-' + tag + '.log');
+      const args = /flag provided but not defined:.*log-file/i.test(raw) ? ['models'] : ['--log-file', directLog, 'models'];
+      const r = spawnSync(exe, args, { env, encoding: 'utf8', timeout: waitSec * 1000, windowsHide: true });
       raw = String((r && r.stdout) || '') + '\n' + String((r && r.stderr) || '');
+      try { if (fs.existsSync(directLog)) logText = fs.readFileSync(directLog, 'utf8'); } catch { }
+      try { fs.rmSync(directLog, { force: true }); } catch { }
     }
-    return raw;
+    return { raw, logText, logMeta: parseAgyLogMeta(logText) };
   }
 
   if (IS_MAC) {
@@ -493,10 +630,12 @@ function runAgyModelsInteractive(exe, proxyEnv) {
     const base = path.join(os.tmpdir(), 'smac-agy-m-' + id);
     const shFile = base + '.sh';
     const outFile = base + '.out';
+    const logFile = base + '.log';
     const doneFile = base + '.done';
     const plistFile = base + '.plist';
     const label = 'com.smac.agyprobe.' + id;
     let raw = '';
+    let logText = '';
     try {
       const uid = typeof process.getuid === 'function' ? String(process.getuid()) : '';
       if (uid) {
@@ -509,7 +648,7 @@ function runAgyModelsInteractive(exe, proxyEnv) {
         for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy']) {
           if (proxyEnv[k]) shLines.push('export ' + k + '=' + JSON.stringify(proxyEnv[k]));
         }
-        shLines.push(JSON.stringify(exe) + ' models > ' + JSON.stringify(outFile) + ' 2>&1');
+        shLines.push(JSON.stringify(exe) + ' --log-file ' + JSON.stringify(logFile) + ' models > ' + JSON.stringify(outFile) + ' 2>&1');
         shLines.push('echo DONE > ' + JSON.stringify(doneFile));
         fs.writeFileSync(shFile, shLines.join('\n') + '\n', { mode: 0o700 });
         const plist = [
@@ -526,28 +665,40 @@ function runAgyModelsInteractive(exe, proxyEnv) {
         spawnSync('launchctl', ['bootout', 'gui/' + uid + '/' + label], { timeout: 5000 });
         const boot = spawnSync('launchctl', ['bootstrap', 'gui/' + uid, plistFile], { timeout: 8000 });
         if (boot.status === 0) {
-          const deadline = Date.now() + 16000;
+          const deadline = Date.now() + 18000;
           while (Date.now() < deadline) {
             if (fs.existsSync(doneFile)) break;
             spawnSync('/bin/sleep', ['0.4'], { timeout: 2000 });
           }
           spawnSync('launchctl', ['bootout', 'gui/' + uid + '/' + label], { timeout: 5000 });
           if (fs.existsSync(outFile)) raw = fs.readFileSync(outFile, 'utf8');
+          if (fs.existsSync(logFile)) logText = fs.readFileSync(logFile, 'utf8');
         }
       }
     } catch { }
     finally {
-      for (const f of [shFile, outFile, doneFile, plistFile]) {
+      for (const f of [shFile, outFile, logFile, doneFile, plistFile]) {
         try { fs.rmSync(f, { force: true }); } catch { }
       }
     }
-    if (raw) return raw;
+    if (raw && !/flag provided but not defined:.*log-file/i.test(raw)) {
+      return { raw, logText, logMeta: parseAgyLogMeta(logText) };
+    }
   }
 
   const env = Object.assign({}, process.env, proxyEnv, { NO_COLOR: '1' });
   delete env.SSH_CONNECTION; delete env.SSH_CLIENT; delete env.SSH_TTY;
-  const r = spawnSync(exe, ['models'], { env, encoding: 'utf8', timeout: 20000, windowsHide: true });
-  return String((r && r.stdout) || '') + '\n' + String((r && r.stderr) || '');
+  const fallbackLog = path.join(os.tmpdir(), 'smac-agy-flog-' + crypto.randomBytes(4).toString('hex') + '.log');
+  let r = spawnSync(exe, ['--log-file', fallbackLog, 'models'], { env, encoding: 'utf8', timeout: 22000, windowsHide: true });
+  let raw = String((r && r.stdout) || '') + '\n' + String((r && r.stderr) || '');
+  if (/flag provided but not defined:.*log-file/i.test(raw)) {
+    r = spawnSync(exe, ['models'], { env, encoding: 'utf8', timeout: 22000, windowsHide: true });
+    raw = String((r && r.stdout) || '') + '\n' + String((r && r.stderr) || '');
+  }
+  let logText = '';
+  try { if (fs.existsSync(fallbackLog)) logText = fs.readFileSync(fallbackLog, 'utf8'); } catch { }
+  try { fs.rmSync(fallbackLog, { force: true }); } catch { }
+  return { raw, logText, logMeta: parseAgyLogMeta(logText) };
 }
 
 function probeAgy() {
@@ -562,13 +713,33 @@ function probeAgy() {
       error: '',
       desktopInstalled: meta.desktopInstalled,
       desktopLoggedIn: meta.desktopLoggedIn,
+      desktopAccount: meta.desktopEmail,
+      activeAccount: '',
       accountHint: meta.accountHint,
+      accountMismatch: false,
       exe: ''
     };
   }
-  const proxyEnv = detectSystemProxyEnv();
-  const raw = runAgyModelsInteractive(exe, proxyEnv);
-  const parsed = parseAgyOutput(raw);
+  let proxyEnv = detectSystemProxyEnv();
+  let usedProxy = proxyEnv.HTTPS_PROXY || proxyEnv.HTTP_PROXY || process.env.HTTPS_PROXY || process.env.HTTP_PROXY || '';
+  const fbProxy = !usedProxy ? detectFallbackLocalProxyEnv() : {};
+  const hasFb = Boolean(fbProxy.HTTPS_PROXY || fbProxy.HTTP_PROXY);
+  let run = runAgyModelsInteractive(exe, proxyEnv, hasFb ? 12 : 22);
+  let parsed = parseAgyOutput(run.raw);
+
+  if (!parsed.models.length && !usedProxy && hasFb) {
+    const retryRun = runAgyModelsInteractive(exe, fbProxy, 22);
+    const retryParsed = parseAgyOutput(retryRun.raw);
+    if (retryParsed.models.length) {
+      run = retryRun;
+      parsed = retryParsed;
+      usedProxy = fbProxy.HTTPS_PROXY || fbProxy.HTTP_PROXY || '';
+    }
+  }
+
+  const activeAccount = (run.logMeta && run.logMeta.email) || '';
+  const desktopAccount = meta.desktopEmail || '';
+  const accountMismatch = Boolean(activeAccount && desktopAccount && activeAccount.toLowerCase() !== desktopAccount.toLowerCase());
   return {
     backend: 'agy',
     models: parsed.models,
@@ -577,7 +748,12 @@ function probeAgy() {
     error: parsed.error,
     desktopInstalled: meta.desktopInstalled,
     desktopLoggedIn: meta.desktopLoggedIn,
-    accountHint: meta.accountHint,
+    activeAccount,
+    desktopAccount,
+    accountHint: activeAccount || desktopAccount,
+    accountMismatch,
+    keyringTimeout: Boolean(run.logMeta && run.logMeta.keyringTimeout),
+    usedProxy,
     exe
   };
 }

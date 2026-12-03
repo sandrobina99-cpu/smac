@@ -60,42 +60,101 @@ function maskAccountEmail(value) {
   return text;
 }
 
+function readLatestAgyCliLogEmail(home) {
+  const logFile = path.join(home, '.gemini', 'antigravity-cli', 'cli.log');
+  try {
+    const st = fs.statSync(logFile);
+    if (!st.isFile()) return { email: '', mtimeMs: 0 };
+    const size = st.size;
+    const readBytes = Math.min(size, 64 * 1024);
+    const fd = fs.openSync(logFile, 'r');
+    let chunk = '';
+    try {
+      const buf = Buffer.alloc(readBytes);
+      fs.readSync(fd, buf, 0, readBytes, Math.max(0, size - readBytes));
+      chunk = buf.toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+    let email = '';
+    const reApply = /applyAuthResult:\s*email=([^\s,;]+@[^\s,;]+)/g;
+    let m;
+    while ((m = reApply.exec(chunk)) !== null) {
+      if (m[1]) email = m[1].trim();
+    }
+    const reOauth = /OAuth:\s*authenticated successfully as\s+([^\s,;]+@[^\s,;]+)/g;
+    while ((m = reOauth.exec(chunk)) !== null) {
+      if (m[1]) email = m[1].trim();
+    }
+    return { email, mtimeMs: Math.round(st.mtimeMs || 0) };
+  } catch {
+    return { email: '', mtimeMs: 0 };
+  }
+}
+
 function detectAntigravityAuth(home) {
   let desktopLoggedIn = false;
-  let accountHint = '';
-  const storageCandidates = IS_WIN
-    ? [path.join(process.env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'Antigravity', 'app_storage.json')]
+  let desktopEmail = '';
+  let desktopMtimeMs = 0;
+  const appDirs = IS_WIN
+    ? [path.join(process.env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'Antigravity')]
     : (IS_MAC
-      ? [path.join(home, 'Library', 'Application Support', 'Antigravity', 'app_storage.json')]
-      : [path.join(home, '.config', 'Antigravity', 'app_storage.json')]);
-  for (const file of storageCandidates) {
+      ? [path.join(home, 'Library', 'Application Support', 'Antigravity')]
+      : [path.join(home, '.config', 'Antigravity')]);
+  for (const appDir of appDirs) {
+    const file = path.join(appDir, 'app_storage.json');
+    try {
+      const st = fs.statSync(file);
+      if (st.isFile()) desktopMtimeMs = Math.max(desktopMtimeMs, Math.round(st.mtimeMs || 0));
+    } catch { }
     const data = readJsonSafe(file);
     if (data && typeof data === 'object') {
       const user = String(data['agy.onboarding.lastLoginUsername'] || '').trim();
       if (user) {
         desktopLoggedIn = true;
-        accountHint = maskAccountEmail(user);
-        break;
+        desktopEmail = user;
       }
     }
+    const scopeFile = path.join(appDir, 'credential-user-scope');
+    try {
+      const st = fs.statSync(scopeFile);
+      if (st.isFile()) {
+        desktopMtimeMs = Math.max(desktopMtimeMs, Math.round(st.mtimeMs || 0));
+        if (fs.readFileSync(scopeFile, 'utf8').trim()) desktopLoggedIn = true;
+      }
+    } catch { }
+    if (desktopEmail) break;
   }
   if (!desktopLoggedIn && isFile(path.join(home, '.gemini', 'antigravity', 'antigravity_state.pbtxt'))) {
     desktopLoggedIn = true;
   }
-  const cliHasAuth = isFile(path.join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'))
+  const cliLog = readLatestAgyCliLogEmail(home);
+  const cliHasAuth = Boolean(cliLog.email)
+    || isFile(path.join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'))
     || isFile(path.join(home, '.gemini', 'oauth_creds.json'))
     || isFile(path.join(home, '.gemini', 'google_accounts.json'));
+
+  let accountHint = '';
+  if (cliLog.email && desktopEmail && cliLog.email.toLowerCase() !== desktopEmail.toLowerCase()) {
+    accountHint = cliLog.mtimeMs >= desktopMtimeMs
+      ? ('CLI: ' + cliLog.email + ' · 桌面端: ' + desktopEmail)
+      : (desktopEmail + '（CLI 最近: ' + cliLog.email + '）');
+  } else {
+    accountHint = (cliLog.mtimeMs >= desktopMtimeMs ? (cliLog.email || desktopEmail) : (desktopEmail || cliLog.email)) || '';
+  }
   if (!accountHint && isFile(path.join(home, '.gemini', 'google_accounts.json'))) {
     const ga = readJsonSafe(path.join(home, '.gemini', 'google_accounts.json'));
     const active = ga && (ga.active || (Array.isArray(ga.old) && ga.old[0]));
     if (typeof active === 'string' && active.trim()) {
-      accountHint = maskAccountEmail(active);
+      accountHint = active.trim();
     }
   }
   return {
     desktopLoggedIn,
     cliHasAuth,
     authenticated: desktopLoggedIn || cliHasAuth,
+    activeAccount: cliLog.email || desktopEmail || '',
+    desktopAccount: desktopEmail,
     accountHint
   };
 }
