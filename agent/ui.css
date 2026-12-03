@@ -783,6 +783,144 @@ select::picker-icon { display: none; }
 .diff-hunk { color: #c4b5fd; white-space: pre-wrap; }
 .activity .more { color: var(--muted-2); font-style: italic; }
 
+/* Antigravity-style live Plan & Step-by-Step checklist card */
+.plan-card {
+  margin: 0 0 11px;
+  border: 1px solid rgba(255, 255, 255, .1);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, .025);
+  overflow: hidden;
+  animation: msgIn .2s var(--ease-out);
+}
+.plan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 13px;
+  border-bottom: 1px solid rgba(255, 255, 255, .06);
+  background: rgba(255, 255, 255, .018);
+}
+.plan-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.plan-title {
+  font-size: 12.6px;
+  font-weight: 600;
+  color: var(--text-strong);
+  letter-spacing: -.01em;
+}
+.plan-pill {
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, .07);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.plan-pill.is-running {
+  background: rgba(96, 165, 250, .14);
+  color: #93c5fd;
+}
+.plan-pill.is-done {
+  background: rgba(74, 222, 128, .12);
+  color: #86efac;
+}
+.plan-pill.is-fail {
+  background: rgba(248, 113, 113, .14);
+  color: #fca5a5;
+}
+.plan-summary-toggle {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  flex: 0 0 auto;
+  transition: background .14s ease, color .14s ease;
+}
+.plan-summary-toggle:hover {
+  background: var(--surface-hover);
+  color: var(--text-strong);
+}
+.plan-summary {
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, .06);
+  font-size: 12.8px;
+  line-height: 1.62;
+  color: #c6c6d2;
+  background: rgba(255, 255, 255, .012);
+}
+.plan-summary > :first-child { margin-top: 0; }
+.plan-summary > :last-child { margin-bottom: 0; }
+.plan-summary p { margin: 0 0 7px; }
+.plan-summary ul, .plan-summary ol { margin: 0 0 7px; padding-left: 18px; }
+.plan-summary li { margin: 2px 0; }
+.plan-summary code {
+  font: 11.6px/1.45 "SF Mono", "Cascadia Mono", "Consolas", monospace;
+  background: rgba(255, 255, 255, .07);
+  border-radius: 4px;
+  padding: 1px 4px;
+  color: #e4e4ec;
+}
+.plan-steps {
+  list-style: none;
+  margin: 0;
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.plan-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 13.6px;
+  line-height: 1.48;
+  transition: opacity .15s ease, color .15s ease;
+}
+.plan-ico {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 18px;
+  margin-top: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.plan-ico svg.plan-spin {
+  animation: spin .95s linear infinite;
+}
+.plan-step-body {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.plan-step-title {
+  overflow-wrap: anywhere;
+}
+.plan-step-note {
+  margin-top: 2px;
+  font-size: 11.8px;
+  line-height: 1.45;
+  color: var(--muted-2);
+  overflow-wrap: anywhere;
+}
+.plan-step.is-done .plan-ico { color: #a7f3d0; }
+.plan-step.is-done .plan-step-title { color: #d4d4dc; }
+.plan-step.is-in_progress .plan-ico { color: #93c5fd; }
+.plan-step.is-in_progress .plan-step-title { color: #f4f4f6; font-weight: 500; }
+.plan-step.is-pending .plan-ico { color: rgba(255, 255, 255, .28); }
+.plan-step.is-pending .plan-step-title { color: var(--muted); }
+.plan-step.is-failed .plan-ico { color: #fca5a5; }
+.plan-step.is-failed .plan-step-title { color: #fecaca; }
+.plan-step.is-skipped .plan-ico { color: rgba(255, 255, 255, .3); }
+.plan-step.is-skipped .plan-step-title { color: var(--muted-2); text-decoration: line-through; }
+
 /* answer typography (Codex calm editorial look) */
 .answer {
   overflow-wrap: anywhere;
@@ -1178,7 +1316,8 @@ select::picker-icon { display: none; }
 }
 .reasoning-picker:hover select { color: var(--text); }
 
-/* fast toggle chip in composer */
+/* plan & fast toggle chips in composer */
+.plan-toggle,
 .fast-toggle {
   display: inline-flex;
   align-items: center;
@@ -1193,8 +1332,11 @@ select::picker-icon { display: none; }
   user-select: none;
   transition: background .15s ease, color .15s ease;
 }
+.plan-toggle:hover,
 .fast-toggle:hover { background: var(--surface-hover); color: var(--text); }
+.plan-toggle input,
 .fast-toggle input { position: absolute; opacity: 0; pointer-events: none; }
+.plan-toggle .switch,
 .fast-toggle .switch {
   width: 24px;
   height: 14px;
@@ -1204,6 +1346,7 @@ select::picker-icon { display: none; }
   flex: 0 0 auto;
   transition: background .16s ease;
 }
+.plan-toggle .switch::after,
 .fast-toggle .switch::after {
   content: '';
   position: absolute;
@@ -1215,6 +1358,9 @@ select::picker-icon { display: none; }
   background: #a1a1aa;
   transition: transform .16s var(--ease-out), background .16s ease;
 }
+.plan-toggle input:checked + .switch { background: rgba(74, 222, 128, .48); }
+.plan-toggle input:checked + .switch::after { transform: translateX(10px); background: #fff; }
+.plan-toggle input:checked ~ .plan-text { color: #d8f8e4; }
 .fast-toggle input:checked + .switch { background: rgba(139, 124, 246, .55); }
 .fast-toggle input:checked + .switch::after { transform: translateX(10px); background: #fff; }
 

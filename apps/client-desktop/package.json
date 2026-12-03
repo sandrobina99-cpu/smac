@@ -1,6 +1,6 @@
 {
   "name": "@sandrobina/client-desktop",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "private": true,
   "author": "sandrobina99-cpu",
   "description": "smac 客户端 — 主机定向握手、固定工作区沙箱 Agent、云端 API 额度与 CLI 一键配置",

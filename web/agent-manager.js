@@ -780,6 +780,8 @@ async function start(options) {
         os: osName,
         files: [
           { local: path.join(AGENT_SRC, 'path-guard.js'), remote: forwardSlash(dir + '/path-guard.js') },
+          { local: path.join(AGENT_SRC, 'plan-engine.js'), remote: forwardSlash(dir + '/plan-engine.js') },
+          { local: path.join(AGENT_SRC, 'cloud-hub-agent.js'), remote: forwardSlash(dir + '/cloud-hub-agent.js') },
           { local: path.join(AGENT_SRC, 'agent-server.js'), remote: forwardSlash(dir + '/agent-server.js') },
           { local: path.join(AGENT_SRC, 'codex-hook.js'), remote: forwardSlash(dir + '/codex-hook.js') },
           { local: path.join(AGENT_SRC, 'smac-mcp.js'), remote: forwardSlash(dir + '/smac-mcp.js') },

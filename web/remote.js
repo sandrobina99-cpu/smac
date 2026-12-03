@@ -768,11 +768,16 @@ function isNetworkError(error) {
 
 function friendlyError(error) {
   const message = String(error && error.message ? error.message : error);
+  if (message.startsWith('所有通道均连接失败')) {
+    return message
+      .replace(/Timed out while waiting for handshake/gi, 'TCP/SSH 握手超时（请检查对端 SSH 服务是否开启及防火墙 22 端口）')
+      .replace(/ECONNREFUSED/gi, '端口拒绝连接');
+  }
   if (/Encrypted private .* no passphrase/i.test(message)) return '私钥已加密，需要输入口令';
   if (/bad passphrase/i.test(message)) return '私钥口令不正确';
   if (/All configured authentication methods failed/i.test(message)) return '认证失败：请检查用户名、私钥或密码';
   if (/Host verification failed/i.test(message)) return '服务器主机密钥与上次记录不一致';
-  if (/Timed out while waiting for handshake|Timed out/i.test(message)) return '连接超时，设备可能不可达';
+  if (/Timed out while waiting for handshake|Timed out/i.test(message)) return '连接超时，设备可能不可达（请检查对端 SSH 服务及 22 端口防火墙）';
   if (/ENOTFOUND|getaddrinfo/i.test(message)) return '找不到该主机，请检查地址';
   if (/ECONNREFUSED/i.test(message)) return '端口拒绝连接，请检查 SSH 端口';
   return message;
@@ -1084,14 +1089,18 @@ function handleConnection(ws, req, url) {
 }
 
 async function startShell(session, device, credentials, send, onSize) {
-  send({ type: 'status', status: 'connecting', message: '正在连接 ' + device.host });
+  const firstCandidate = (sshDial.orderedHosts(device) || [])[0];
+  const initialLabel = firstCandidate
+    ? (firstCandidate.host + ' (' + firstCandidate.label + ')')
+    : device.host;
+  send({ type: 'status', status: 'connecting', message: '正在连接 ' + initialLabel });
 
   const result = await connectDevice(device, credentials, 100, 30, (host, isFallback) => {
     if (!isFallback) return;
     send({
       type: 'status',
       status: 'fallback',
-      message: '主地址不可达，正在尝试 ' + host
+      message: '上一通道不可达，正在切换尝试 ' + host
     });
   });
   const conn = result.conn;

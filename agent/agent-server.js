@@ -20,6 +20,7 @@ const { spawn, spawnSync } = require('child_process');
 const { StringDecoder } = require('string_decoder');
 const guestEnv = require('./guest-env');
 const cloudHub = require('./cloud-hub-agent');
+const planEngine = require('./plan-engine');
 
 const IS_WIN = process.platform === 'win32';
 const GUEST_MODE = process.env.SMAC_GUEST_MODE === '1';
@@ -63,7 +64,8 @@ const SMAC_MCP_TOOLS_CSV = [
   'mcp__smac__move_path',
   'mcp__smac__delete_path',
   'mcp__smac__find_files',
-  'mcp__smac__grep'
+  'mcp__smac__grep',
+  'mcp__smac__update_plan'
 ].join(',');
 const AGY_KEY_MARKER = path.join(DIR, 'agy-key-mode.json');
 const AGY_SETTINGS = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'settings.json');
@@ -2012,6 +2014,8 @@ function publicTurnOf(value) {
     workdirPath: t.workdirPath || '',
     reasoning: t.reasoning || '',
     fast: Boolean(t.fast),
+    planMode: t.planMode !== false,
+    plan: t.plan || null,
     images: Array.isArray(t.images) ? t.images.slice(0, 12) : [],
     usage: t.usage || null,
     startedAt: t.startedAt,
@@ -2041,6 +2045,26 @@ function emit(event, target) {
   }
 }
 
+function applyPlanToTurn(target, rawPlan) {
+  if (!target || target.status !== 'running') { return null; }
+  const next = planEngine.normalizePlan(rawPlan, target.plan);
+  if (!next) { return null; }
+  const prevSig = target.plan
+    ? JSON.stringify({ t: target.plan.title, s: target.plan.summary, st: target.plan.steps })
+    : '';
+  const nextSig = JSON.stringify({ t: next.title, s: next.summary, st: next.steps });
+  if (prevSig && prevSig === nextSig) { return target.plan; }
+  target.plan = next;
+  emit({ type: 'plan', plan: next }, target);
+  const line = planEngine.formatPlanActivityLine(next);
+  if (line) {
+    const prefixed = (target.activity && !target.activity.endsWith('\n') ? '\n' : '') + line;
+    target.activity += prefixed;
+    emit({ type: 'activity', text: prefixed }, target);
+  }
+  return next;
+}
+
 // Hermes' rich one-shot output:
 //   Query: ... / Initializing agent... / ───── / tool activity / ╭─ ⚕ Hermes ─╮ answer ╰─╯
 // The chat UI wants the activity and the answer separately, streamed.
@@ -2050,10 +2074,18 @@ function createParser(target) {
   let mode = 'preamble';
   let answerTail = '';
 
-  function emitAnswer(text) {
+  function emitAnswerRaw(text) {
     if (!text || target.status !== 'running') { return; }
     target.answer += text;
     emit({ type: 'answer', text }, target);
+  }
+  const planFilter = planEngine.createPlanStreamFilter(
+    parsed => applyPlanToTurn(target, parsed),
+    emitAnswerRaw
+  );
+  function emitAnswer(text) {
+    if (!text || target.status !== 'running') { return; }
+    planFilter.push(text);
   }
 
   function emitActivity(text) {
@@ -2121,6 +2153,7 @@ function createParser(target) {
       const rest = decoder.end();
       if (rest) { consumeMessage(rest); }
       if (pending) { handleLine(pending); pending = ''; }
+      planFilter.flush();
     }
   };
 }
@@ -2139,10 +2172,18 @@ function createCodexParser(target) {
   const decoder = new StringDecoder('utf8');
   let pending = '';
 
-  function emitAnswer(text) {
+  function emitAnswerRaw(text) {
     if (!text || target.status !== 'running') { return; }
     target.answer += text;
     emit({ type: 'answer', text }, target);
+  }
+  const planFilter = planEngine.createPlanStreamFilter(
+    parsed => applyPlanToTurn(target, parsed),
+    emitAnswerRaw
+  );
+  function emitAnswer(text) {
+    if (!text || target.status !== 'running') { return; }
+    planFilter.push(text);
   }
 
   function emitActivity(text) {
@@ -2181,12 +2222,28 @@ function createCodexParser(target) {
         }
         return;
       }
+      if (kind === 'todo_list') {
+        const items = Array.isArray(item.items) ? item.items : [];
+        if (items.length) {
+          applyPlanToTurn(target, {
+            steps: items.map(it => ({
+              title: String((it && (it.text || it.title)) || ''),
+              status: it && it.completed ? 'done' : 'pending'
+            }))
+          });
+        }
+        return;
+      }
       if (kind === 'mcp_tool_call') {
-        if (type !== 'item.completed') { return; }
         const tool = String(item.tool || '').trim() || 'tool';
+        const args = item.arguments && typeof item.arguments === 'object' ? item.arguments : {};
+        if (planEngine.isPlanToolName(tool)) {
+          applyPlanToTurn(target, args);
+          return;
+        }
+        if (type !== 'item.completed') { return; }
         const server = String(item.server || '').trim();
         const name = server ? server + '.' + tool : tool;
-        const args = item.arguments && typeof item.arguments === 'object' ? item.arguments : {};
         const argText = Object.keys(args).slice(0, 3).map(key => {
           let value = args[key];
           if (value && typeof value === 'object') { value = JSON.stringify(value); }
@@ -2296,6 +2353,7 @@ function createCodexParser(target) {
       const rest = decoder.end();
       if (rest) { pending += rest; }
       if (pending) { handleLine(pending); pending = ''; }
+      planFilter.flush();
     }
   };
 }
@@ -2311,11 +2369,20 @@ function createClaudeParser(target, saveSessionFn, labelName) {
   let pending = '';
   let sawDelta = false;
   const toolNames = new Map();
+  const planToolIds = new Set();
 
-  function emitAnswer(text) {
+  function emitAnswerRaw(text) {
     if (!text || target.status !== 'running') { return; }
     target.answer += text;
     emit({ type: 'answer', text }, target);
+  }
+  const planFilter = planEngine.createPlanStreamFilter(
+    parsed => applyPlanToTurn(target, parsed),
+    emitAnswerRaw
+  );
+  function emitAnswer(text) {
+    if (!text || target.status !== 'running') { return; }
+    planFilter.push(text);
   }
 
   function emitActivity(text) {
@@ -2336,9 +2403,15 @@ function createClaudeParser(target, saveSessionFn, labelName) {
     const raw = String(block.name || 'tool');
     const short = raw.replace(/^mcp__/, '').replace(/^smac__/, 'smac.');
     const input = block.input && typeof block.input === 'object' ? block.input : {};
+    const idStr = String(block.id || '');
+    toolNames.set(idStr, short);
+    if (planEngine.isPlanToolName(raw)) {
+      if (idStr) planToolIds.add(idStr);
+      applyPlanToTurn(target, input);
+      return;
+    }
     const argText = Object.keys(input).slice(0, 3).map(key =>
       key + '=' + summarize(input[key], 60)).join(', ');
-    toolNames.set(String(block.id || ''), short);
     emitActivity('┊ ' + short + '(' + argText + ')\n');
   }
 
@@ -2401,7 +2474,9 @@ function createClaudeParser(target, saveSessionFn, labelName) {
       const content = event.message && Array.isArray(event.message.content) ? event.message.content : [];
       content.forEach(block => {
         if (!block || block.type !== 'tool_result') { return; }
-        const name = toolNames.get(String(block.tool_use_id || '')) || 'tool';
+        const idStr = String(block.tool_use_id || '');
+        if (planToolIds.has(idStr) && !block.is_error) { return; }
+        const name = toolNames.get(idStr) || 'tool';
         if (block.is_error) {
           emitActivity('! ' + name + ' 失败: ' + summarize(block.content) + '\n');
           return;
@@ -2482,6 +2557,7 @@ function createClaudeParser(target, saveSessionFn, labelName) {
       const rest = decoder.end();
       if (rest) { pending += rest; }
       if (pending) { handleLine(pending); pending = ''; }
+      planFilter.flush();
     }
   };
 }
@@ -2492,10 +2568,18 @@ function createAgyParser(target) {
   let pending = '';
   let deltaStep = -1;
 
-  function emitAnswer(text) {
+  function emitAnswerRaw(text) {
     if (!text || target.status !== 'running') { return; }
     target.answer += text;
     emit({ type: 'answer', text }, target);
+  }
+  const planFilter = planEngine.createPlanStreamFilter(
+    parsed => applyPlanToTurn(target, parsed),
+    emitAnswerRaw
+  );
+  function emitAnswer(text) {
+    if (!text || target.status !== 'running') { return; }
+    planFilter.push(text);
   }
 
   function emitActivity(text) {
@@ -2537,18 +2621,27 @@ function createAgyParser(target) {
         }
         if (!done) { deltaStep = index; }
       }
-      if (String(step.step_type || '') === 'tool' && String(step.state || '') === 'DONE') {
+      if (String(step.step_type || '') === 'tool') {
         const info = step.tool_info || {};
-        const name = String(step.tool_name || info.name || 'tool').replace(/^mcp__/, '').replace(/^smac__/, 'smac.');
+        const rawToolName = String(step.tool_name || info.name || 'tool');
         const params = info.parameters && typeof info.parameters === 'object' ? info.parameters : {};
-        const argText = Object.keys(params).slice(0, 3).map(key =>
-          key + '=' + summarize(params[key], 60)).join(', ');
-        const failure = info.error ? summarize(info.error.message || info.error, 200) : '';
-        if (failure) {
-          emitActivity('! ' + name + '(' + argText + ') 失败: ' + failure + '\n');
-        } else {
-          const output = summarize(info.output || '', 120);
-          emitActivity('┊ ' + name + '(' + argText + ')' + (output ? ' → ' + output : '') + '\n');
+        if (planEngine.isPlanToolName(rawToolName)) {
+          if (Object.keys(params).length) {
+            applyPlanToTurn(target, params);
+          }
+          return;
+        }
+        if (String(step.state || '') === 'DONE') {
+          const name = rawToolName.replace(/^mcp__/, '').replace(/^smac__/, 'smac.');
+          const argText = Object.keys(params).slice(0, 3).map(key =>
+            key + '=' + summarize(params[key], 60)).join(', ');
+          const failure = info.error ? summarize(info.error.message || info.error, 200) : '';
+          if (failure) {
+            emitActivity('! ' + name + '(' + argText + ') 失败: ' + failure + '\n');
+          } else {
+            const output = summarize(info.output || '', 120);
+            emitActivity('┊ ' + name + '(' + argText + ')' + (output ? ' → ' + output : '') + '\n');
+          }
         }
       }
       return;
@@ -2616,6 +2709,7 @@ function createAgyParser(target) {
       const rest = decoder.end();
       if (rest) { pending += rest; }
       if (pending) { handleLine(pending); pending = ''; }
+      planFilter.flush();
     }
   };
 }
@@ -2709,6 +2803,9 @@ function beginHistoryTurn(t) {
 function finishHistoryTurn(t) {
   if (!t || t.historySaved) { return; }
   t.historySaved = true;
+  if (t.plan) {
+    t.plan = planEngine.reconcilePlanOnFinish(t.plan, t.status);
+  }
   try {
     const now = new Date().toISOString();
     const record = readSessionRecord(t.sessionName) || {
@@ -2740,6 +2837,8 @@ function finishHistoryTurn(t) {
       workdir: t.workdir || '',
       reasoning: t.reasoning || '',
       fast: Boolean(t.fast),
+      planMode: t.planMode !== false,
+      plan: t.plan || null,
       images: Array.isArray(t.images) ? t.images.slice(0, 12) : [],
       usage: t.usage || null,
       durationMs: t.durationMs == null ? null : t.durationMs,
@@ -3077,6 +3176,7 @@ function startTurn(body) {
   if (work.error) { return { code: 400, error: work.error }; }
   const reasoning = normalizeReasoning(body.reasoning);
   const fast = Boolean(body.fast);
+  const planMode = body.planMode !== false;
 
   let image = String(body.image || '').trim();
   if (image) {
@@ -3128,32 +3228,33 @@ function startTurn(body) {
       return { code: 403, error: '管理员未开放主机本地订阅复用，当前账号默认使用云端分发 API · Agent。' };
     }
   }
+  const plannedPrompt = planEngine.wrapPromptWithPlanDirective(effectivePrompt, config.backend, planMode);
   if (config.backend === 'smac-hub') {
-    return startCloudHubTurn({ prompt: effectivePrompt, displayPrompt: prompt, config, root, work, reasoning, body });
+    return startCloudHubTurn({ prompt: effectivePrompt, displayPrompt: prompt, config, root, work, reasoning, planMode, body });
   }
   if (image && config.backend !== 'hermes' && config.backend !== 'codex') {
     return { code: 400, error: backendLabel(config.backend) + ' 后端暂不支持原生图片通道；请以文件方式上传或切换 Codex / Hermes。' };
   }
   if (config.backend === 'dsh') {
-    return startDshTurn({ prompt: effectivePrompt, displayPrompt: prompt, config, root, work, reasoning, body });
+    return startDshTurn({ prompt: plannedPrompt, displayPrompt: prompt, config, root, work, reasoning, planMode, body });
   }
   if (config.backend === 'codex') {
-    return startCodexTurn({ prompt: effectivePrompt, displayPrompt: prompt, image, config, root, work, reasoning, fast, body });
+    return startCodexTurn({ prompt: plannedPrompt, displayPrompt: prompt, image, config, root, work, reasoning, fast, planMode, body });
   }
   if (config.backend === 'claude') {
-    return startClaudeTurn({ prompt: effectivePrompt, displayPrompt: prompt, image, config, root, work, reasoning, body });
+    return startClaudeTurn({ prompt: plannedPrompt, displayPrompt: prompt, image, config, root, work, reasoning, planMode, body });
   }
   if (config.backend === 'agy') {
-    return startAgyTurn({ prompt: effectivePrompt, displayPrompt: prompt, image, config, root, work, reasoning, body });
+    return startAgyTurn({ prompt: plannedPrompt, displayPrompt: prompt, image, config, root, work, reasoning, planMode, body });
   }
   if (config.backend === 'workbuddy') {
-    return startWorkBuddyTurn({ prompt: effectivePrompt, displayPrompt: prompt, config, root, work, reasoning, body });
+    return startWorkBuddyTurn({ prompt: plannedPrompt, displayPrompt: prompt, config, root, work, reasoning, planMode, body });
   }
   if (config.backend === 'qoder') {
-    return startQoderTurn({ prompt: effectivePrompt, displayPrompt: prompt, config, root, work, reasoning, body });
+    return startQoderTurn({ prompt: plannedPrompt, displayPrompt: prompt, config, root, work, reasoning, planMode, body });
   }
   if (config.backend === 'opencode') {
-    return startOpencodeTurn({ prompt: effectivePrompt, displayPrompt: prompt, config, root, work, body });
+    return startOpencodeTurn({ prompt: plannedPrompt, displayPrompt: prompt, config, root, work, planMode, body });
   }
 
   const hermes = findHermes();
@@ -3173,7 +3274,7 @@ function startTurn(body) {
   const turnDir = path.join(TURN_DIR, id);
   fs.mkdirSync(turnDir, { recursive: true });
   const promptFile = path.join(turnDir, 'prompt.txt');
-  fs.writeFileSync(promptFile, effectivePrompt, 'utf8');
+  fs.writeFileSync(promptFile, plannedPrompt, 'utf8');
 
   const args = [
     'chat',
@@ -3218,6 +3319,8 @@ function startTurn(body) {
     model,
     reasoning,
     fast: false,
+    planMode,
+    plan: null,
     image,
     images: [],
     imageCandidates: [],
@@ -3317,7 +3420,7 @@ function startTurn(body) {
 // except the `smac` MCP file server denied by a PreToolUse hook. The MCP server
 // enforces the same sync-root limits as the Hermes backend.
 function startCodexTurn(options) {
-  const { prompt, displayPrompt, image, config, root, work, reasoning, fast, body } = options;
+  const { prompt, displayPrompt, image, config, root, work, reasoning, fast, planMode, body } = options;
   const codex = findCodex();
   if (!codex) {
     return { code: 400, error: '远端没有安装 Codex CLI；请先在控制台启动一次 Codex 后端（会自动安装），或手动装到 ~/.smac-agent/tools。' };
@@ -3372,6 +3475,8 @@ function startCodexTurn(options) {
     model,
     reasoning,
     fast,
+    planMode: planMode !== false,
+    plan: null,
     image,
     images: [],
     imageCandidates: [],
@@ -3476,7 +3581,7 @@ function startCodexTurn(options) {
 // Claude Code backend: built-in tools are disabled entirely; the model can
 // only call the smac MCP server, which enforces the same sync-root limits.
 function startClaudeTurn(options) {
-  const { prompt, displayPrompt, image, config, root, work, reasoning, body } = options;
+  const { prompt, displayPrompt, image, config, root, work, reasoning, planMode, body } = options;
   const claude = findClaude();
   if (!claude) {
     return { code: 400, error: '远端没有安装 Claude Code CLI；请先在控制台用 Claude 后端启动一次（会自动安装），或手动装到 ~/.smac-agent/tools。' };
@@ -3530,6 +3635,8 @@ function startClaudeTurn(options) {
     model,
     reasoning,
     fast: false,
+    planMode: planMode !== false,
+    plan: null,
     image: '',
     images: [],
     imageCandidates: [],
@@ -3636,7 +3743,7 @@ function startClaudeTurn(options) {
 // allow rule mcp(smac/*) pre-approves it. Other tools stay in request-review
 // mode, where headless runs soft-deny anything that needs a human approval.
 function startAgyTurn(options) {
-  const { prompt, displayPrompt, image, config, root, work, reasoning, body } = options;
+  const { prompt, displayPrompt, image, config, root, work, reasoning, planMode, body } = options;
   const agy = findAgy();
   if (!agy) {
     return { code: 400, error: '远端没有安装 Gemini / Antigravity CLI；请先在控制台用该后端启动一次（会自动安装），或手动安装 agy。' };
@@ -3681,6 +3788,8 @@ function startAgyTurn(options) {
     model,
     reasoning,
     fast: false,
+    planMode: planMode !== false,
+    plan: null,
     image: '',
     images: [],
     imageCandidates: [],
@@ -3785,7 +3894,7 @@ function startAgyTurn(options) {
 // headlessly with built-in tools disallowed and smac MCP file tools explicitly
 // pre-approved (CODEBUDDY_DEFER_TOOL_LOADING=0).
 function startWorkBuddyTurn(options) {
-  const { prompt, displayPrompt, config, root, work, reasoning, body } = options;
+  const { prompt, displayPrompt, config, root, work, reasoning, planMode, body } = options;
   const editions = findWorkBuddyEditions();
   if (!editions.length) {
     return { code: 400, error: '远端没有检测到 WorkBuddy（CN / 国际版）或 CodeBuddy CLI。' };
@@ -3849,6 +3958,8 @@ function startWorkBuddyTurn(options) {
     model: model || 'auto',
     reasoning: reasoning || '',
     fast: false,
+    planMode: planMode !== false,
+    plan: null,
     image: '',
     images: [],
     imageCandidates: [],
@@ -3953,7 +4064,7 @@ function startWorkBuddyTurn(options) {
 // desktop app's bundled qoder-worker-runtime.obf.mjs via ELECTRON_RUN_AS_NODE=1
 // with built-in tools disabled and smac MCP file tools pre-approved.
 function startQoderTurn(options) {
-  const { prompt, displayPrompt, config, root, work, reasoning, body } = options;
+  const { prompt, displayPrompt, config, root, work, reasoning, planMode, body } = options;
   const editions = findQoderEditions();
   if (!editions.length) {
     return { code: 400, error: '远端没有检测到 Qoder（国内版 CN 或国际版）。' };
@@ -4008,6 +4119,8 @@ function startQoderTurn(options) {
     model: model || 'auto',
     reasoning: reasoning || '',
     fast: false,
+    planMode: planMode !== false,
+    plan: null,
     image: '',
     images: [],
     imageCandidates: [],
@@ -4110,7 +4223,7 @@ function startQoderTurn(options) {
 }
 
 function startCloudHubTurn(options) {
-  const { prompt, displayPrompt, config, root, work, reasoning, body } = options;
+  const { prompt, displayPrompt, config, root, work, reasoning, planMode, body } = options;
   const sessionName = sanitizeSession(body.sessionName);
   const id = newTurnId();
   const model = String(body.model || config.model || '').trim().slice(0, 160);
@@ -4129,6 +4242,8 @@ function startCloudHubTurn(options) {
     model,
     reasoning: reasoning || '',
     fast: false,
+    planMode: planMode !== false,
+    plan: null,
     image: '',
     images: [],
     imageCandidates: [],
@@ -4468,7 +4583,7 @@ function formatDshToolLine(msg) {
 }
 
 function startDshTurn(options) {
-  const { prompt, displayPrompt, config, root, work, reasoning, body } = options;
+  const { prompt, displayPrompt, config, root, work, reasoning, planMode, body } = options;
   const dsh = findDsh();
   if (!dsh) {
     return { code: 400, error: '客机没有检测到 DeepSeek Harness（内置 dsh CLI）。' };
@@ -4515,6 +4630,8 @@ function startDshTurn(options) {
     model: prepared.model,
     reasoning: reasoning || '',
     fast: false,
+    planMode: planMode !== false,
+    plan: null,
     image: '',
     images: [],
     imageCandidates: [],
@@ -4569,6 +4686,14 @@ function startDshTurn(options) {
   timer.unref();
 
   let stdoutBuf = '';
+  const dshPlanFilter = planEngine.createPlanStreamFilter(
+    parsed => applyPlanToTurn(thisTurn, parsed),
+    clean => {
+      if (!clean || thisTurn.status !== 'running') return;
+      thisTurn.answer += clean;
+      emit({ type: 'answer', text: clean }, thisTurn);
+    }
+  );
   const handleLine = line => {
     const trimmed = line.trim();
     if (!trimmed || !trimmed.startsWith('{')) return;
@@ -4580,14 +4705,16 @@ function startDshTurn(options) {
       return;
     }
     if (msg.type === 'tool_call') {
+      if (planEngine.isPlanToolName(msg.tool) || (/todo|plan|steps/i.test(String(msg.tool || '')) && msg.input)) {
+        if (applyPlanToTurn(thisTurn, msg.input)) return;
+      }
       const actLine = formatDshToolLine(msg) + '\n';
       thisTurn.activity += actLine;
       emit({ type: 'activity', text: actLine }, thisTurn);
       return;
     }
     if (msg.type === 'text' && typeof msg.text === 'string' && msg.text) {
-      thisTurn.answer += msg.text;
-      emit({ type: 'answer', text: msg.text }, thisTurn);
+      dshPlanFilter.push(msg.text);
       return;
     }
     if (msg.type === 'status' && msg.phase === 'step_end' && msg.usage) {
@@ -4607,8 +4734,7 @@ function startDshTurn(options) {
         saveDshSession(sessionName, thisTurn.sessionId);
       }
       if (msg.text && !thisTurn.answer) {
-        thisTurn.answer = String(msg.text);
-        emit({ type: 'answer', text: thisTurn.answer }, thisTurn);
+        dshPlanFilter.push(String(msg.text));
       }
       if (msg.reason && msg.reason.kind === 'error' && msg.reason.error) {
         thisTurn.error = String(msg.reason.error.message || 'DeepSeek Harness 执行失败');
@@ -4630,6 +4756,7 @@ function startDshTurn(options) {
     clearTimeout(timer);
     if (runningChild === child) runningChild = null;
     if (stdoutBuf.trim()) handleLine(stdoutBuf);
+    try { dshPlanFilter.flush(); } catch { }
     if (thisTurn.status !== 'running') {
       finishHistoryTurn(thisTurn);
       return;
@@ -4659,7 +4786,7 @@ function startDshTurn(options) {
 }
 
 function startOpencodeTurn(options) {
-  const { prompt, displayPrompt, config, root, work, body } = options;
+  const { prompt, displayPrompt, config, root, work, planMode, body } = options;
   const opencode = findOpencode();
   if (!opencode) {
     return { code: 400, error: '客机没有安装 OpenCode CLI。' };
@@ -4686,6 +4813,8 @@ function startOpencodeTurn(options) {
     model: model || 'default',
     reasoning: '',
     fast: false,
+    planMode: planMode !== false,
+    plan: null,
     image: '',
     images: [],
     imageCandidates: [],
@@ -4734,10 +4863,17 @@ function startOpencodeTurn(options) {
   }, config.timeoutSeconds * 1000);
   timer.unref();
 
+  const ocPlanFilter = planEngine.createPlanStreamFilter(
+    parsed => applyPlanToTurn(thisTurn, parsed),
+    clean => {
+      if (!clean || thisTurn.status !== 'running') return;
+      thisTurn.answer += clean;
+      emit({ type: 'answer', text: clean }, thisTurn);
+    }
+  );
   child.stdout.on('data', chunk => {
     const text = stripAnsi(chunk.toString('utf8'));
-    thisTurn.answer += text;
-    emit({ type: 'answer', text }, thisTurn);
+    ocPlanFilter.push(text);
   });
   child.stderr.on('data', chunk => {
     thisTurn.raw += stripAnsi(chunk.toString('utf8'));
@@ -4746,6 +4882,7 @@ function startOpencodeTurn(options) {
   child.on('close', code => {
     clearTimeout(timer);
     if (runningChild === child) runningChild = null;
+    try { ocPlanFilter.flush(); } catch { }
     if (thisTurn.status !== 'running') {
       finishHistoryTurn(thisTurn);
       return;

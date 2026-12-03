@@ -15,6 +15,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const planEngine = require('./plan-engine');
 
 const IS_WIN = process.platform === 'win32';
 const MAX_TEXT = 48 * 1024;
@@ -301,6 +302,37 @@ const CLOUD_TOOLS = [
           query: { type: 'string' },
           path: { type: 'string' },
           max_results: { type: 'integer' }
+        }
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'update_plan',
+      description: '向用户展示或实时更新任务拆解方案（Plan）与分步完成状态清单。复杂/多步任务开始前先调用一次列出方案与步骤，每完成一步更新状态（done / in_progress / pending / failed / skipped），结束前全部勾选 done。',
+      parameters: {
+        type: 'object',
+        required: ['steps'],
+        properties: {
+          title: { type: 'string', description: '可选：整体计划短标题' },
+          summary: { type: 'string', description: '可选：本次执行方案的具体说明（支持 Markdown）' },
+          steps: {
+            type: 'array',
+            description: '完整有序步骤列表（每次传全量）',
+            items: {
+              type: 'object',
+              required: ['title', 'status'],
+              properties: {
+                title: { type: 'string', description: '简短明确的动作标题' },
+                status: {
+                  type: 'string',
+                  enum: ['pending', 'in_progress', 'done', 'failed', 'skipped']
+                },
+                note: { type: 'string', description: '可选：单步补充说明或产出结果' }
+              }
+            }
+          }
         }
       }
     }
@@ -701,12 +733,39 @@ async function runCloudHubLoop({ agentDir, turnObj, prompt, rootPath, workdirPat
 
   const session = loadCloudSession(agentDir, turnObj.sessionName);
   const relWork = path.relative(rootPath, workdirPath).split(path.sep).join('/') || '.';
-  const systemPrompt = [
+  const planEnabled = turnObj.planMode !== false;
+  const systemLines = [
     '你是运行在 smac 沙箱主机上的智能助手，绑定了当前用户的云端分发 API 账号。',
     `当前固定工作根目录：${cfg.workspaceLabel}（当前子工作区：${relWork}）。`,
     '你只能使用提供的文件工具在当前工作根目录内读写与检索文件，严禁尝试访问根目录之外的任何路径。',
     '完成文件修改后，请用清晰简洁的中文向用户汇报结果和涉及的文件路径。'
-  ].join('\n');
+  ];
+  if (planEnabled) {
+    systemLines.push('', planEngine.buildPlanSystemDirective('smac-hub'));
+  }
+  const systemPrompt = systemLines.join('\n');
+
+  const applyPlan = rawPlan => {
+    const nextPlan = planEngine.normalizePlan(rawPlan, turnObj.plan);
+    if (!nextPlan) return null;
+    turnObj.plan = nextPlan;
+    emit({ type: 'plan', plan: nextPlan }, turnObj);
+    const line = planEngine.formatPlanActivityLine(nextPlan);
+    if (line) {
+      const prefixed = (turnObj.activity && !turnObj.activity.endsWith('\n') ? '\n' : '') + line;
+      turnObj.activity += prefixed;
+      emit({ type: 'activity', text: prefixed }, turnObj);
+    }
+    return nextPlan;
+  };
+  const answerFilter = planEngine.createPlanStreamFilter(
+    parsed => applyPlan(parsed),
+    cleanChunk => {
+      if (!cleanChunk || turnObj.status !== 'running') return;
+      turnObj.answer += cleanChunk;
+      emit({ type: 'answer', text: cleanChunk }, turnObj);
+    }
+  );
 
   const messages = [
     { role: 'system', content: systemPrompt },
@@ -726,7 +785,7 @@ async function runCloudHubLoop({ agentDir, turnObj, prompt, rootPath, workdirPat
       const reqBody = {
         model: chosenModel,
         messages,
-        tools: CLOUD_TOOLS,
+        tools: planEnabled ? CLOUD_TOOLS : CLOUD_TOOLS.filter(t => t.function && t.function.name !== 'update_plan'),
         tool_choice: 'auto',
         stream: true
       };
@@ -748,8 +807,7 @@ async function runCloudHubLoop({ agentDir, turnObj, prompt, rootPath, workdirPat
           emit({ type: 'activity', text: delta.reasoning }, turnObj);
         }
         if (delta.content) {
-          turnObj.answer += delta.content;
-          emit({ type: 'answer', text: delta.content }, turnObj);
+          answerFilter.push(delta.content);
         }
       });
 
@@ -760,8 +818,9 @@ async function runCloudHubLoop({ agentDir, turnObj, prompt, rootPath, workdirPat
       }
 
       if (!stepRes.toolCalls.length) {
+        answerFilter.flush();
         if (stepRes.content) {
-          persistable.push({ role: 'assistant', content: stepRes.content });
+          persistable.push({ role: 'assistant', content: turnObj.answer || stepRes.content });
         }
         break;
       }
@@ -778,6 +837,17 @@ async function runCloudHubLoop({ agentDir, turnObj, prompt, rootPath, workdirPat
         const fnName = tc.function.name;
         let parsedArgs = {};
         try { parsedArgs = JSON.parse(tc.function.arguments || '{}'); } catch { parsedArgs = {}; }
+
+        if (planEngine.isPlanToolName(fnName)) {
+          const updated = applyPlan(parsedArgs);
+          messages.push({
+            role: 'tool',
+            tool_call_id: tc.id,
+            content: updated ? planEngine.formatPlanToolResult(updated) : 'Plan 参数无效，请传入包含 title/status 的 steps 数组。'
+          });
+          continue;
+        }
+
         const targetHint = parsedArgs.path || parsedArgs.from || parsedArgs.query || parsedArgs.pattern || '';
         const actLine = (turnObj.activity && !turnObj.activity.endsWith('\n') ? '\n' : '')
           + `• ${fnName}${targetHint ? ' ' + String(targetHint).slice(0, 120) : ''}\n`;
@@ -800,12 +870,14 @@ async function runCloudHubLoop({ agentDir, turnObj, prompt, rootPath, workdirPat
           content: clipText(toolOut)
         });
       }
+      answerFilter.flush();
       if (turnObj.answer && !turnObj.answer.endsWith('\n')) {
         turnObj.answer += '\n';
         emit({ type: 'answer', text: '\n' }, turnObj);
       }
     }
 
+    answerFilter.flush();
     if (turnObj.status === 'running') {
       turnObj.endedAt = new Date().toISOString();
       turnObj.durationMs = Date.parse(turnObj.endedAt) - Date.parse(turnObj.startedAt);
@@ -813,6 +885,9 @@ async function runCloudHubLoop({ agentDir, turnObj, prompt, rootPath, workdirPat
       turnObj.activity = String(turnObj.activity || '').replace(/\s+$/, '');
       if (turnObj.answer) {
         turnObj.status = 'done';
+        if (turnObj.plan) {
+          turnObj.plan = planEngine.reconcilePlanOnFinish(turnObj.plan, 'done');
+        }
         saveCloudSession(session.file, persistable);
       } else {
         turnObj.status = 'error';

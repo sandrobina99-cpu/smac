@@ -10,6 +10,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const planEngine = require('./plan-engine');
 
 const args = process.argv.slice(2);
 function argValue(name) {
@@ -467,6 +468,35 @@ const TOOLS = [
       },
       required: ['pattern']
     }
+  },
+  {
+    name: 'update_plan',
+    description: 'Publish or update a live Antigravity-style task plan & step-by-step checklist visible to the user. Call before starting a multi-step task, after completing each step (marking finished steps done and next step in_progress), and once more with all completed steps marked done before the final reply. Always pass the full ordered steps list.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Optional short title for the overall plan.' },
+        summary: { type: 'string', description: 'Concise concrete plan summary (approach, key files, verification points; Markdown supported).' },
+        steps: {
+          type: 'array',
+          description: 'Full ordered checklist of 2 to 12 concise steps.',
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string', description: 'Short imperative step title (2-12 words).' },
+              status: {
+                type: 'string',
+                enum: ['pending', 'in_progress', 'done', 'failed', 'skipped'],
+                description: 'Current status of the step.'
+              },
+              note: { type: 'string', description: 'Optional brief note or outcome for this step.' }
+            },
+            required: ['title', 'status']
+          }
+        }
+      },
+      required: ['steps']
+    }
   }
 ];
 
@@ -516,6 +546,13 @@ function callTool(name, input) {
           argsValue.pattern,
           argsValue
         ));
+      case 'update_plan': {
+        const normalized = planEngine.normalizePlan(argsValue, null);
+        if (!normalized) {
+          return errorResult('update_plan 需要至少提供有效的 steps 列表或 summary');
+        }
+        return textResult(planEngine.formatPlanToolResult(normalized));
+      }
       default:
         return errorResult('未知工具: ' + name);
     }

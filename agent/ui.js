@@ -22,6 +22,7 @@
     model: '',
     reasoning: '',
     fast: false,
+    planMode: true,
     wdPath: '',
     wdParent: '',
     previewPath: '',
@@ -53,6 +54,8 @@
   const providerSelect = $('#providerSelect');
   const modelSelect = $('#modelSelect');
   const reasoningSelect = $('#reasoningSelect');
+  const planField = $('#planField');
+  const planToggle = $('#planToggle');
   const fastField = $('#fastField');
   const fastToggle = $('#fastToggle');
   const workdirNameEl = $('#workdirName');
@@ -846,6 +849,10 @@
     stateEl.className = 'state';
     who.append(name, model, stateEl);
 
+    const planCard = document.createElement('section');
+    planCard.className = 'plan-card';
+    planCard.hidden = true;
+
     const activity = document.createElement('details');
     activity.className = 'activity';
     activity.hidden = true;
@@ -874,9 +881,10 @@
     error.className = 'error-box';
     error.hidden = true;
 
-    body.append(who, activity, answer, gallery, meta, error);
+    body.append(who, planCard, activity, answer, gallery, meta, error);
     el.append(avatar, body);
 
+    msg._planEl = planCard;
     msg._answerEl = answer;
     msg._activityEl = activity;
     msg._activityBody = activityBody;
@@ -930,6 +938,142 @@
       if (msg && msg.role === 'assistant' && msg.text) { renderAnswerNow(msg); }
     });
   };
+
+  function planStepIconSvg(status, running) {
+    if (status === 'done') {
+      return '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">'
+        + '<circle cx="10" cy="10" r="8" stroke="currentColor" stroke-width="1.45"/>'
+        + '<path d="M6.6 10.3 9 12.7 13.7 7.7" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>'
+        + '</svg>';
+    }
+    if (status === 'in_progress') {
+      if (running) {
+        return '<svg class="plan-spin" viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">'
+          + '<circle cx="10" cy="10" r="8" stroke="currentColor" stroke-opacity=".22" stroke-width="1.6"/>'
+          + '<path d="M10 2a8 8 0 0 1 8 8" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>'
+          + '<circle cx="10" cy="10" r="2.3" fill="currentColor"/>'
+          + '</svg>';
+      }
+      return '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">'
+        + '<circle cx="10" cy="10" r="8" stroke="currentColor" stroke-width="1.45"/>'
+        + '<circle cx="10" cy="10" r="2.6" fill="currentColor"/>'
+        + '</svg>';
+    }
+    if (status === 'failed') {
+      return '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">'
+        + '<circle cx="10" cy="10" r="8" stroke="currentColor" stroke-width="1.45"/>'
+        + '<path d="M7.2 7.2 12.8 12.8M12.8 7.2 7.2 12.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>'
+        + '</svg>';
+    }
+    if (status === 'skipped') {
+      return '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">'
+        + '<circle cx="10" cy="10" r="8" stroke="currentColor" stroke-width="1.4" stroke-dasharray="2.5 2"/>'
+        + '<path d="M6.8 10h6.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>'
+        + '</svg>';
+    }
+    return '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">'
+      + '<circle cx="10" cy="10" r="8" stroke="currentColor" stroke-width="1.4"/>'
+      + '</svg>';
+  }
+
+  function renderPlan(msg) {
+    if (!msg._planEl) { return; }
+    const plan = msg.plan;
+    const steps = plan && Array.isArray(plan.steps) ? plan.steps : [];
+    const summary = plan && plan.summary ? String(plan.summary).trim() : '';
+    const title = plan && plan.title ? String(plan.title).trim() : '';
+    if (!steps.length && !summary) {
+      msg._planEl.hidden = true;
+      return;
+    }
+    const sig = JSON.stringify({ title, summary, steps, status: msg.status, collapsed: Boolean(msg._planSummaryCollapsed) });
+    if (msg._renderedPlanSig === sig) { return; }
+    msg._renderedPlanSig = sig;
+    msg._planEl.hidden = false;
+
+    const stick = nearBottom();
+    const running = msg.status === 'running';
+    let doneCount = 0;
+    let failedCount = 0;
+    let activeCount = 0;
+    steps.forEach(s => {
+      if (s.status === 'done') doneCount += 1;
+      else if (s.status === 'failed') failedCount += 1;
+      else if (s.status === 'in_progress') activeCount += 1;
+    });
+    const allDone = steps.length > 0 && doneCount === steps.length;
+
+    msg._planEl.replaceChildren();
+
+    const head = document.createElement('div');
+    head.className = 'plan-head';
+    const headLeft = document.createElement('div');
+    headLeft.className = 'plan-head-left';
+    const heading = document.createElement('span');
+    heading.className = 'plan-title';
+    heading.textContent = title || '执行计划';
+    headLeft.append(heading);
+
+    if (steps.length) {
+      const pill = document.createElement('span');
+      pill.className = 'plan-pill' + (allDone ? ' is-done' : (failedCount ? ' is-fail' : (running && activeCount ? ' is-running' : '')));
+      pill.textContent = allDone
+        ? (doneCount + ' / ' + steps.length + ' 已完成')
+        : (running ? (doneCount + ' / ' + steps.length + ' 执行中') : (doneCount + ' / ' + steps.length));
+      headLeft.append(pill);
+    }
+    head.append(headLeft);
+
+    if (summary) {
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = 'plan-summary-toggle';
+      toggleBtn.textContent = msg._planSummaryCollapsed ? '展开方案' : '收起方案';
+      toggleBtn.addEventListener('click', () => {
+        msg._planSummaryCollapsed = !msg._planSummaryCollapsed;
+        renderPlan(msg);
+      });
+      head.append(toggleBtn);
+    }
+    msg._planEl.append(head);
+
+    if (summary && !msg._planSummaryCollapsed) {
+      const sumBox = document.createElement('div');
+      sumBox.className = 'plan-summary';
+      sumBox.innerHTML = renderMarkdown(summary);
+      msg._planEl.append(sumBox);
+    }
+
+    if (steps.length) {
+      const list = document.createElement('ul');
+      list.className = 'plan-steps';
+      steps.forEach(step => {
+        const st = String(step.status || 'pending');
+        const li = document.createElement('li');
+        li.className = 'plan-step is-' + st + (running && st === 'in_progress' ? ' is-live' : '');
+        const ico = document.createElement('span');
+        ico.className = 'plan-ico';
+        ico.innerHTML = planStepIconSvg(st, running);
+        const textWrap = document.createElement('div');
+        textWrap.className = 'plan-step-body';
+        const titleEl = document.createElement('div');
+        titleEl.className = 'plan-step-title';
+        titleEl.textContent = step.title || '';
+        textWrap.append(titleEl);
+        if (step.note) {
+          const noteEl = document.createElement('div');
+          noteEl.className = 'plan-step-note';
+          noteEl.textContent = step.note;
+          textWrap.append(noteEl);
+        }
+        li.append(ico, textWrap);
+        list.append(li);
+      });
+      msg._planEl.append(list);
+    }
+
+    if (stick) { scrollToBottom(true); }
+  }
 
   function renderActivity(msg) {
     if (!msg._activityEl) { return; }
@@ -1137,6 +1281,7 @@
     renderMessage(msg);
     messagesEl.append(msg._el);
     if (msg.role === 'assistant') {
+      renderPlan(msg);
       renderAnswerNow(msg);
       renderActivity(msg);
       renderMeta(msg);
@@ -1157,6 +1302,7 @@
         turnId,
         text: '',
         activity: '',
+        plan: null,
         status: 'running',
         error: '',
         backend: state.backend,
@@ -1188,6 +1334,7 @@
     const msg = ensureAssistant(turn.id);
     if (turn.answer) { msg.text = turn.answer; }
     if (turn.activity) { msg.activity = turn.activity; }
+    if (turn.plan) { msg.plan = turn.plan; }
     msg.status = turn.status || 'done';
     msg.backend = turn.backend || msg.backend;
     msg.provider = turn.provider || msg.provider;
@@ -1207,6 +1354,7 @@
     clearTimeout(msg._activityTimer);
     msg._answerTimer = null;
     msg._activityTimer = null;
+    renderPlan(msg);
     renderAnswerNow(msg);
     renderActivity(msg);
     renderMeta(msg);
@@ -1261,9 +1409,11 @@
     msg.usage = turn.usage || msg.usage || null;
     if (turn.answer) { msg.text = turn.answer; }
     if (turn.activity) { msg.activity = turn.activity; }
+    if (turn.plan) { msg.plan = turn.plan; }
 
     if (turn.status === 'running') {
       msg.status = 'running';
+      renderPlan(msg);
       renderAnswerNow(msg);
       renderActivity(msg);
       renderMeta(msg);
@@ -1284,7 +1434,14 @@
     state.lastSeq = Number(event.seq) || state.lastSeq;
     const turnId = event.turnId;
     if (!turnId || turnId === state.ignoredTurnId) { return; }
-    if (event.type === 'activity') {
+    if (event.type === 'plan') {
+      const msg = ensureAssistant(turnId);
+      if (event.plan) {
+        msg.plan = event.plan;
+        renderPlan(msg);
+      }
+      if (!state.running) { setRunning(true); }
+    } else if (event.type === 'activity') {
       const msg = ensureAssistant(turnId);
       msg.activity += event.text || '';
       scheduleActivity(msg);
@@ -1374,6 +1531,7 @@
       at: msg.at || 0,
       turnId: msg.turnId || '',
       activity: msg.activity ? msg.activity.slice(-16000) : '',
+      plan: msg.plan || null,
       status: msg.status || '',
       error: msg.error || '',
       backend: msg.backend || '',
@@ -1398,6 +1556,7 @@
       model: state.model,
       reasoning: state.reasoning,
       fast: state.fast,
+      planMode: state.planMode,
       messages,
       savedAt: Date.now()
     };
@@ -1422,6 +1581,7 @@
       renderMessage(msg);
       messagesEl.append(msg._el);
       if (msg.role === 'assistant') {
+        renderPlan(msg);
         renderAnswerNow(msg);
         renderActivity(msg);
         renderMeta(msg);
@@ -1442,6 +1602,7 @@
       at: typeof msg.at === 'number' ? msg.at : (Date.parse(msg.at) || Date.now()),
       turnId: msg.turnId || '',
       activity: msg.activity || '',
+      plan: msg.plan || null,
       status: msg.status || 'done',
       error: msg.error || '',
       backend: msg.backend || '',
@@ -2225,6 +2386,12 @@
       state.fast = true;
       fastToggle.checked = true;
     }
+    if (typeof saved.planMode === 'boolean') {
+      state.planMode = saved.planMode;
+    }
+    if (planToggle) {
+      planToggle.checked = state.planMode !== false;
+    }
     if (info.authError) {
       setStatus(info.authError, 'warn');
     } else if (models && models.error) {
@@ -2525,6 +2692,7 @@
           model: state.model,
           reasoning: state.reasoning,
           fast: state.fast,
+          planMode: state.planMode !== false,
           image: imagePath,
           files: uploadedFiles,
           interrupt: interrupting || undefined
@@ -2705,6 +2873,12 @@
       state.fast = Boolean(fastToggle.checked);
       saveHistory();
     });
+    if (planToggle) {
+      planToggle.addEventListener('change', () => {
+        state.planMode = Boolean(planToggle.checked);
+        saveHistory();
+      });
+    }
 
     providerSelect.addEventListener('change', () => {
       state.provider = providerSelect.value;
