@@ -1171,6 +1171,7 @@ module.exports = {
   available,
   listDevices,
   saveDevice,
+  updateDevice,
   removeDevice,
   resetHostKey,
   testDevice,
