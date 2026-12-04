@@ -830,7 +830,7 @@ async function refreshState() {
     const topoSig = JSON.stringify([
       data.localAdminNodeId || '',
       (data.adminNodes || []).map(n => [n.id, n.online, n.primaryIp]),
-      (data.devices || []).map(d => [d.id, d.isAdminNode, d.hostAdminNodeId, d.handshakeStatus, d.guestDisconnected, Boolean(d.pendingCommand), Boolean(d.sandboxReady), d.sandboxPort || 0, Boolean(d.allowHostSubscriptions)])
+      (data.devices || []).map(d => [d.id, d.isAdminNode, d.hostAdminNodeId, d.handshakeStatus, d.guestDisconnected, Boolean(d.pendingCommand), Boolean(d.sandboxReady), d.sandboxPort || 0, Boolean(d.allowHostSubscriptions), Boolean(d.trustMode), Boolean(d.agentTrustMode)])
     ]);
     if (topoSig !== state.lastTopoSig) {
       state.lastTopoSig = topoSig;
@@ -989,6 +989,37 @@ async function detectGuestEnv(deviceId, force) {
   }
 }
 
+function syncAgentTrustUi(deviceId, overrideTrust) {
+  const toggle = $('#agentTrustModeToggle');
+  const card = $('#agentTrustModeCard');
+  const badge = $('#agentTrustModeBadge');
+  const pairsHint = $('#agentPairsHint');
+  const info = agentInfo();
+  let enabled = false;
+  if (overrideTrust !== undefined) {
+    enabled = Boolean(overrideTrust);
+  } else if (info && info.running && (!deviceId || info.deviceId === deviceId)) {
+    enabled = Boolean(info.trustMode);
+  } else if (deviceId && state.agentOptions && Array.isArray(state.agentOptions.devices)) {
+    const dev = state.agentOptions.devices.find(d => d.id === deviceId);
+    enabled = Boolean(dev && dev.agentTrustMode);
+  } else if (deviceId && state.data && Array.isArray(state.data.devices)) {
+    const dev = state.data.devices.find(d => d.id === deviceId);
+    enabled = Boolean(dev && dev.agentTrustMode);
+  }
+  if (toggle) toggle.checked = enabled;
+  if (card) card.classList.toggle('on', enabled);
+  if (badge) {
+    badge.classList.toggle('on', enabled);
+    badge.textContent = enabled ? '已开启 · 全主机权限 · 免批执行' : '已关闭 · 沙箱隔离';
+  }
+  if (pairsHint) {
+    pairsHint.textContent = enabled
+      ? '已开启信任模式：所选同步目录将作为默认起始工作区，Agent 同时允许访问目标主机工作区之外的任意文件，并默认执行无需批准。'
+      : '目录来自该客机的同步文件夹；Agent 只允许在这些客机同步目录内读写与检索文件，越界直接拒绝。';
+  }
+}
+
 function renderAgent(data) {
   const info = data || agentInfo();
   if (!info) return;
@@ -1005,6 +1036,7 @@ function renderAgent(data) {
       + (info.os ? ' · ' + escapeHtml(info.os) : '');
     meta.innerHTML = [
       ['无头引擎', agentBackendLabel(info.backend) + (info.model ? ' · ' + info.model : '')],
+      ['权限模式', info.trustMode ? '信任模式（全主机权限 · 默认免批）' : '沙箱隔离（仅限同步目录）'],
       ['本机入口', info.url ? '127.0.0.1:' + info.localPort : '—'],
       ['远端服务', '127.0.0.1:' + (info.remotePort || '—') + '（静默后台）'],
       ['允许目录', String((info.roots || []).length) + ' 个同步文件夹'],
@@ -1020,6 +1052,7 @@ function renderAgent(data) {
     if (deviceSelect) deviceSelect.disabled = true;
     const backendSelect = $('#agentBackend');
     if (backendSelect) backendSelect.disabled = true;
+    syncAgentTrustUi(info.deviceId, Boolean(info.trustMode));
     if (count) {
       count.hidden = false;
       count.textContent = '1';
@@ -1034,6 +1067,7 @@ function renderAgent(data) {
     if (deviceSelect) deviceSelect.disabled = false;
     const backendSelect = $('#agentBackend');
     if (backendSelect) backendSelect.disabled = false;
+    syncAgentTrustUi(deviceSelect ? deviceSelect.value : '');
     if (count) count.hidden = true;
   }
 }
@@ -1198,6 +1232,7 @@ async function refreshAgentOptions(force) {
   if (!sameDevice && backendSelect) { backendSelect.value = savedBackend; }
   const backend = backendSelect ? normalizeAgentBackend(backendSelect.value) : savedBackend;
   loadAgentCredentials(chosen);
+  syncAgentTrustUi(chosen, chosenDev ? Boolean(chosenDev.agentTrustMode) : false);
   detectGuestEnv(chosen, false);
   if (!devices.length) {
     renderAgent(info);
@@ -1326,8 +1361,9 @@ function openStandaloneAgentPopup(url) {
 async function startAgent() {
   const deviceId = $('#agentDevice').value;
   const pairs = $$('#agentPairs input[type="checkbox"]').filter(input => input.checked).map(input => input.value);
+  const trustMode = Boolean($('#agentTrustModeToggle') && $('#agentTrustModeToggle').checked);
   if (!deviceId) { toast('请选择目标客机设备', 'error'); return; }
-  if (!pairs.length) {
+  if (!pairs.length && !trustMode) {
     toast('请先为该客机添加并勾选至少一个允许操作的同步目录', 'error');
     openAddSyncForDevice(deviceId);
     return;
@@ -1353,7 +1389,8 @@ async function startAgent() {
       pairs,
       backend: normalizeAgentBackend($('#agentBackend').value),
       provider: $('#agentProvider').value,
-      model: $('#agentModel').value
+      model: $('#agentModel').value,
+      trustMode
     });
     if (state.data) state.data.agent = result.agent;
     renderAgent(result.agent);
@@ -2423,6 +2460,49 @@ function wire() {
   }
 
   $('#btnAgentStop').addEventListener('click', stopAgent);
+  const trustToggle = $('#agentTrustModeToggle');
+  if (trustToggle) {
+    trustToggle.addEventListener('change', async event => {
+      const deviceId = $('#agentDevice') ? $('#agentDevice').value : '';
+      const next = Boolean(event.target.checked);
+      if (!deviceId) {
+        event.target.checked = false;
+        toast('请先选择目标设备', 'warn');
+        return;
+      }
+      if (next) {
+        const ok = await confirmDialog(
+          '开启 Agent 信任模式',
+          '开启后，被连接的设备 Agent 将获得目标主机的全部访问权限：<br>• 允许读写工作区之外的任意文件<br>• 终端命令与操作默认执行无需批准<br><br>此开关仅在管理端可见与控制，Agent 界面不可见。确定开启吗？',
+          '确认开启'
+        );
+        if (!ok) {
+          event.target.checked = false;
+          syncAgentTrustUi(deviceId, false);
+          return;
+        }
+      }
+      try {
+        const res = await post('/api/agent/trust', { deviceId, trustMode: next });
+        if (state.agentOptions && Array.isArray(state.agentOptions.devices)) {
+          const dev = state.agentOptions.devices.find(d => d.id === deviceId);
+          if (dev) dev.agentTrustMode = Boolean(res.trustMode);
+        }
+        if (state.data && state.data.agent && res.agent) {
+          state.data.agent = res.agent;
+        }
+        syncAgentTrustUi(deviceId, Boolean(res.trustMode));
+        renderAgent(state.data && state.data.agent);
+        await refreshState();
+        if (window.SmacRemote) window.SmacRemote.loadDevices();
+        toast(res.trustMode ? '已开启信任模式（全主机权限 · 默认免批执行）' : '已关闭信任模式（已恢复沙箱隔离）', res.trustMode ? 'ok' : 'info', 3500);
+      } catch (error) {
+        event.target.checked = !next;
+        syncAgentTrustUi(deviceId, !next);
+        toast(error.message, 'error');
+      }
+    });
+  }
   $('#btnAgentRefresh').addEventListener('click', () => {
     state.agentLoadedFor = '';
     refreshAgentOptions(true);

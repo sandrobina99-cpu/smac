@@ -1376,6 +1376,10 @@ async function handleApi(req, res, url) {
       if (subPath === '/password' && result && result.token) {
         apiHubBridge.writeHubState({ token: result.token });
       }
+      if ((req.method === 'PATCH' || req.method === 'POST') && subPath.startsWith('/users')) {
+        await apiHubBridge.syncFullTopology().catch(() => null);
+        stateCache.clear();
+      }
       sendJson(res, 200, result);
     } catch (error) {
       sendJson(res, error.statusCode || 400, { ok: false, error: String(error && error.message ? error.message : error) });
@@ -1445,6 +1449,22 @@ async function handleApi(req, res, url) {
     return;
   }
 
+  if (req.method === 'POST' && route === '/api/agent/trust') {
+    const body = await readBody(req);
+    const deviceId = String(body.deviceId || '').trim();
+    if (!deviceId) { sendJson(res, 400, { ok: false, error: '缺少目标设备 ID' }); return; }
+    const denyMsg = checkDirectDeviceById(deviceId);
+    if (denyMsg) { sendJson(res, 403, { ok: false, error: denyMsg }); return; }
+    try {
+      const result = await agent.setTrustMode(deviceId, Boolean(body.trustMode));
+      stateCache.clear();
+      sendJson(res, 200, result);
+    } catch (error) {
+      sendJson(res, 400, { ok: false, error: String(error && error.message ? error.message : error) });
+    }
+    return;
+  }
+
   if (req.method === 'POST' && route === '/api/agent/start') {
     const body = await readBody(req);
     const denyMsg = checkDirectDeviceById(String(body.deviceId || '').trim());
@@ -1455,7 +1475,8 @@ async function handleApi(req, res, url) {
         pairs: Array.isArray(body.pairs) ? body.pairs : [],
         backend: String(body.backend || '').trim(),
         provider: String(body.provider || '').trim(),
-        model: String(body.model || '').trim()
+        model: String(body.model || '').trim(),
+        trustMode: body.trustMode !== undefined ? Boolean(body.trustMode) : undefined
       });
       sendJson(res, 200, { ok: true, agent: state });
     } catch (error) {

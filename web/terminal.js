@@ -331,22 +331,43 @@
         ? '<div class="device-env-box empty"><span>尚未探测 CLI / Desktop 环境</span><button class="link-inline" type="button" data-action="detect-env">立即探测</button></div>'
         : '');
 
-    const lockAttr = operable ? '' : ' disabled title="仅限直连主机操作"';
+    const hostTrustHtml = (isAdmin || (operable && !device.accountId))
+      ? '<div class="host-trust-box' + (device.agentTrustMode ? ' on' : '') + '">' +
+          '<div class="host-trust-info">' +
+            '<b>Agent 信任模式</b>' +
+            '<span class="trust-mode-pill' + (device.agentTrustMode ? ' on' : '') + '">' +
+              (device.agentTrustMode ? '已开启 · 全主机权限' : '已关闭 · 仅限同步目录') +
+            '</span>' +
+          '</div>' +
+          '<label class="switch" title="仅在管理端手动控制；开启后允许访问工作区外文件且默认执行无需批准"><input type="checkbox" data-action="toggle-agent-trust"' + (device.agentTrustMode ? ' checked' : '') + '><span class="track"></span></label>' +
+        '</div>'
+      : '';
+
     const safeAcctUser = String(device.accountUsername || '').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '');
     const sandboxDirLabel = device.sandboxWorkspaceDir || (safeAcctUser ? ('~/smac-guests/' + safeAcctUser) : '');
     const sandboxHtml = (!isAdmin && operable && safeAcctUser)
       ? '<div class="guest-sandbox-box">' +
           '<div class="guest-sandbox-head">' +
             '<b>客机隔离沙箱 · ' + (device.sandboxReady ? ('运行中 · 端口 ' + esc(device.sandboxPort || '')) : (device.clientPublicKey ? '准备启动中…' : '等待客户端上报 SSH 公钥')) + '</b>' +
-            '<span class="hub-host-sub-pill' + (device.allowHostSubscriptions ? ' on' : '') + '">' + (device.allowHostSubscriptions ? '允许复用主机订阅' : '默认云端分发 API') + '</span>' +
+            '<div class="guest-sandbox-pills">' +
+              (device.trustMode ? '<span class="trust-mode-pill on" title="信任模式已开启：客机 Agent 拥有主机全部访问权限且免批执行（Agent 界面不可见）">信任模式 · 全主机权限</span>' : '') +
+              '<span class="hub-host-sub-pill' + (device.allowHostSubscriptions ? ' on' : '') + '">' + (device.allowHostSubscriptions ? '允许复用主机订阅' : '默认云端分发 API') + '</span>' +
+            '</div>' +
           '</div>' +
           '<div class="guest-sandbox-path">' +
             '<span>固定根目录：<code>' + esc(sandboxDirLabel) + '</code></span>' +
             '<button class="btn ghost tiny" type="button" data-action="open-guest-sandbox"><svg><use href="#i-folder"/></svg>打开隔离目录</button>' +
           '</div>' +
+          (device.accountId
+            ? '<div class="guest-trust-row' + (device.trustMode ? ' on' : '') + '">' +
+                '<span><b>信任模式</b> · ' + (device.trustMode ? '已开启：客机可访问本主机全目录且免批执行' : '已关闭：仅限隔离根目录') + '</span>' +
+                '<label class="switch" title="仅管理端可见：控制该账号客机 Agent 的信任模式"><input type="checkbox" data-action="toggle-guest-trust"' + (device.trustMode ? ' checked' : '') + '><span class="track"></span></label>' +
+              '</div>'
+            : '') +
         '</div>'
       : '';
 
+    const lockAttr = operable ? '' : ' disabled title="仅限直连主机操作"';
     const cardClasses = [
       'device-card',
       isAdmin ? 'is-admin-node' : '',
@@ -377,6 +398,7 @@
         pendingBannerHtml +
         lockBarHtml +
         pendingCmdHtml +
+        hostTrustHtml +
         sandboxHtml +
         envHtml +
         '<div class="device-note' + (device.lastError && !device.lastConnectedAt ? ' bad' : '') + '">' + last + '</div>' +
@@ -1206,7 +1228,7 @@
 
     const handleGridClick = async event => {
       const actionEl = event.target.closest('[data-action]');
-      if (!actionEl || actionEl.disabled) return;
+      if (!actionEl || actionEl.disabled || actionEl.tagName === 'INPUT') return;
       const card = event.target.closest('.device-card');
       if (!card || !card.dataset.id) return;
       const device = RS.devices.find(item => item.id === card.dataset.id);
@@ -1289,8 +1311,67 @@
       }
     };
 
+    const handleGridChange = async event => {
+      const input = event.target;
+      if (!input || input.tagName !== 'INPUT' || !input.dataset.action) return;
+      const card = input.closest('.device-card');
+      if (!card || !card.dataset.id) return;
+      const device = RS.devices.find(item => item.id === card.dataset.id);
+      if (!device) return;
+      const next = Boolean(input.checked);
+      if (input.dataset.action === 'toggle-agent-trust') {
+        if (next) {
+          const ok = await ask(
+            '开启主机 Agent 信任模式',
+            '开启后，连接「<b>' + esc(device.name) + '</b>」的远程 Agent 将获得目标主机的全部访问权限：<br>• 允许读写工作区之外的任意文件<br>• 命令与操作默认执行无需批准<br><br>此设置仅在管理端可见，Agent 界面不可见。确定开启吗？',
+            '确认开启'
+          );
+          if (!ok) { input.checked = false; return; }
+        }
+        try {
+          await post('/api/agent/trust', { deviceId: device.id, trustMode: next });
+          notify('已' + (next ? '开启' : '关闭') + '「' + device.name + '」的 Agent 信任模式', next ? 'ok' : 'info', 3200);
+          await loadDevices();
+        } catch (err) {
+          input.checked = !next;
+          notify(err.message, 'error');
+        }
+        return;
+      }
+      if (input.dataset.action === 'toggle-guest-trust') {
+        if (!device.accountId) { input.checked = !next; return; }
+        if (next) {
+          const ok = await ask(
+            '开启客机账号信任模式',
+            '开启后，账号 <b>@' + esc(device.accountUsername || '') + '</b> 下接入本机的客机 Agent 将获得本主机的全部访问权限：<br>• 允许读写工作区之外的任意文件<br>• 终端命令与操作默认执行无需批准<br><br>此开关仅在管理端可见与控制，客机端与 Agent 界面均不可见。确定开启吗？',
+            '确认开启'
+          );
+          if (!ok) { input.checked = false; return; }
+        }
+        try {
+          await api('/api/hub/admin/users/' + encodeURIComponent(device.accountId), {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ trustMode: next })
+          });
+          notify('已' + (next ? '开启' : '关闭') + '客机账号 @' + (device.accountUsername || '') + ' 的信任模式（已实时生效）', next ? 'ok' : 'info', 3500);
+          await loadDevices();
+          if (window.SmacHub && typeof window.SmacHub.refreshDashboard === 'function') {
+            window.SmacHub.refreshDashboard();
+          }
+        } catch (err) {
+          input.checked = !next;
+          notify(err.message, 'error');
+        }
+      }
+    };
+
     $('#deviceGrid').addEventListener('click', handleGridClick);
-    if ($('#adminDeviceGrid')) $('#adminDeviceGrid').addEventListener('click', handleGridClick);
+    $('#deviceGrid').addEventListener('change', handleGridChange);
+    if ($('#adminDeviceGrid')) {
+      $('#adminDeviceGrid').addEventListener('click', handleGridClick);
+      $('#adminDeviceGrid').addEventListener('change', handleGridChange);
+    }
 
     $('#btnSaveDevice').addEventListener('click', saveDevice);
     $('#btnPickKey').addEventListener('click', pickKey);

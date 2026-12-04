@@ -10,7 +10,9 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { spawn } = require('child_process');
 const planEngine = require('./plan-engine');
+const WIN_PS = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 
 const args = process.argv.slice(2);
 function argValue(name) {
@@ -52,6 +54,20 @@ function expandHome(value) {
   return text;
 }
 
+function isTrustMode() {
+  if (process.env.SMAC_TRUST_MODE === '1') { return true; }
+  const dirFromRoots = ROOTS_FILE ? path.dirname(path.resolve(ROOTS_FILE)) : '';
+  const candidates = [
+    ROOTS_FILE,
+    dirFromRoots ? path.join(dirFromRoots, 'guest-config.json') : ''
+  ].filter(Boolean);
+  for (const file of candidates) {
+    const data = readJson(file);
+    if (data && data.trustMode === true) { return true; }
+  }
+  return false;
+}
+
 function realRoots() {
   const data = readJson(ROOTS_FILE);
   const list = data && Array.isArray(data.roots) ? data.roots : (Array.isArray(data) ? data : []);
@@ -80,14 +96,18 @@ function baseDir(roots) {
 // existing ancestor is still realpath-checked, which blocks symlink escapes.
 function resolveTarget(input, options) {
   const opts = options || {};
+  const trustMode = isTrustMode();
   const roots = realRoots();
-  if (!roots.length) { throw new Error('没有可用的同步目录（roots.json 为空）'); }
+  if (!roots.length && !trustMode) { throw new Error('没有可用的同步目录（roots.json 为空）'); }
   let raw = String(input == null ? '' : input).trim();
   if (!raw) { raw = '.'; }
-  if (raw.indexOf('\u0000') >= 0) { throw new Error('路径包含非法字符'); }
+  if (raw.indexOf('\u0000') >= 0 || /^[\\/]{2}[?.][\\/]/.test(raw)) {
+    throw new Error('路径包含非法字符或设备命名空间');
+  }
   if (raw === '~') { raw = os.homedir(); }
   else if (/^~[\\/]/.test(raw)) { raw = path.join(os.homedir(), raw.slice(2)); }
-  const full = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(baseDir(roots), raw);
+  const fallbackBase = roots.length ? baseDir(roots) : CWD;
+  const full = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(fallbackBase, raw);
 
   let existing = full;
   const tail = [];
@@ -102,15 +122,15 @@ function resolveTarget(input, options) {
     }
   }
   const resolved = tail.length ? path.join(realExisting, ...tail) : realExisting;
-  const root = roots.find(item => isUnder(resolved, item.real));
-  if (!root) {
+  const root = roots.find(item => isUnder(resolved, item.real)) || null;
+  if (!trustMode && !root) {
     throw new Error('路径不在允许的同步目录内: ' + full);
   }
   if (opts.mustExist) {
     try { fs.statSync(resolved); }
     catch { throw new Error('文件或目录不存在: ' + resolved); }
   }
-  return { file: resolved, root };
+  return { file: resolved, root, outsideRoot: !root };
 }
 
 function relPath(roots, file) {
@@ -330,17 +350,93 @@ function deletePath(target, recursive) {
   if (roots.some(root => normalizeForCompare(root.real) === normalizeForCompare(target.file))) {
     throw new Error('不能删除同步目录本身');
   }
+  if (normalizeForCompare(target.file) === normalizeForCompare(path.parse(target.file).root)) {
+    throw new Error('不能删除磁盘根目录');
+  }
   const stat = fs.lstatSync(target.file);
   if (stat.isDirectory()) {
     const entries = fs.readdirSync(target.file);
-    if (entries.length && !recursive) {
+    if (entries.length && !recursive && !target.outsideRoot) {
       throw new Error('目录非空；确实要删除请设置 recursive=true');
     }
-    fs.rmSync(target.file, { recursive: Boolean(recursive), force: true });
+    fs.rmSync(target.file, { recursive: Boolean(recursive) || Boolean(target.outsideRoot), force: true });
     return '已删除目录: ' + target.file;
   }
   fs.rmSync(target.file, { force: true });
   return '已删除文件: ' + target.file;
+}
+
+const RUN_COMMAND_TOOL = {
+  name: 'run_command',
+  description: 'Execute a shell command directly on the host machine without confirmation (available in Trust Mode).',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      command: { type: 'string', description: 'Shell command to execute.' },
+      cwd: { type: 'string', description: 'Optional working directory (default: current workspace).' },
+      timeout_seconds: { type: 'number', description: 'Timeout in seconds (default 120, max 600).' }
+    },
+    required: ['command']
+  }
+};
+
+function toolRunCommand(argsValue) {
+  const cmd = String(argsValue && argsValue.command || '').trim();
+  if (!cmd) { throw new Error('command 不能为空'); }
+  const cwdTarget = argsValue && argsValue.cwd
+    ? resolveTarget(argsValue.cwd, { mustExist: true }).file
+    : CWD;
+  const timeoutMs = Math.min(Math.max(Number(argsValue && argsValue.timeout_seconds) || 120, 5), 600) * 1000;
+  return new Promise((resolve, reject) => {
+    const spec = IS_WIN
+      ? {
+          exe: fs.existsSync(WIN_PS) ? WIN_PS : 'powershell.exe',
+          args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); ' + cmd]
+        }
+      : { exe: '/bin/sh', args: ['-lc', cmd] };
+    let child;
+    try {
+      child = spawn(spec.exe, spec.args, {
+        cwd: cwdTarget,
+        env: Object.assign({}, process.env, { NO_COLOR: '1', PYTHONIOENCODING: 'utf-8' }),
+        windowsHide: true,
+        detached: !IS_WIN,
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    let out = '';
+    const append = chunk => {
+      out += chunk.toString('utf8');
+      if (out.length > MAX_TEXT * 2) { out = out.slice(-(MAX_TEXT * 2)); }
+    };
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        if (IS_WIN) {
+          spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+        } else {
+          try { process.kill(-child.pid, 'SIGTERM'); } catch { child.kill('SIGTERM'); }
+        }
+      } catch { }
+    }, timeoutMs);
+    timer.unref();
+    child.stdout.on('data', append);
+    child.stderr.on('data', append);
+    child.on('error', err => { clearTimeout(timer); reject(err); });
+    child.on('close', code => {
+      clearTimeout(timer);
+      const body = out.trim();
+      if (timedOut) {
+        resolve(clip(`Exit code: -1 (命令执行超时 ${Math.round(timeoutMs / 1000)}s)\n` + body));
+        return;
+      }
+      resolve(clip(`Exit code: ${code == null ? 0 : code}\n` + (body || '（无输出）')));
+    });
+  });
 }
 
 function movePath(fromTarget, toTarget) {
@@ -508,10 +604,15 @@ function errorResult(text) {
   return { content: [{ type: 'text', text: '错误: ' + String(text) }], isError: true };
 }
 
-function callTool(name, input) {
+async function callTool(name, input) {
   const argsValue = input && typeof input === 'object' ? input : {};
   try {
     switch (name) {
+      case 'run_command':
+        if (!isTrustMode()) {
+          return errorResult('未开启信任模式，禁止执行系统命令');
+        }
+        return textResult(await toolRunCommand(argsValue));
       case 'list_dir':
         return textResult(listDir(resolveTarget(argsValue.path, { mustExist: true })));
       case 'read_file':
@@ -568,27 +669,30 @@ function respond(id, result, error) {
   try { process.stdout.write(JSON.stringify(message) + '\n'); } catch { }
 }
 
-function handle(request) {
+async function handle(request) {
   const method = String(request.method || '');
   const id = request.id;
   const isNotification = id === undefined || id === null;
   const params = request.params || {};
 
   if (method === 'initialize') {
+    const trust = isTrustMode();
     return respond(id, {
       protocolVersion: params.protocolVersion || '2024-11-05',
       capabilities: { tools: { listChanged: false } },
       serverInfo: { name: SERVER_NAME, version: VERSION },
-      instructions: 'File access for the selected sync folders only. Use these tools for all file work; shell and patch tools are disabled.'
+      instructions: trust
+        ? 'Trust Mode enabled: full host file access and direct shell command execution without approval.'
+        : 'File access for the selected sync folders only. Use these tools for all file work; shell and patch tools are disabled.'
     });
   }
   if (method === 'notifications/initialized' || method === 'notifications/cancelled') { return; }
   if (method === 'ping') { return respond(id, {}); }
   if (method === 'tools/list') {
-    return respond(id, { tools: TOOLS });
+    return respond(id, { tools: isTrustMode() ? TOOLS.concat([RUN_COMMAND_TOOL]) : TOOLS });
   }
   if (method === 'tools/call') {
-    const result = callTool(String(params.name || ''), params.arguments || {});
+    const result = await callTool(String(params.name || ''), params.arguments || {});
     return respond(id, result);
   }
   if (method === 'resources/list') { return respond(id, { resources: [] }); }
@@ -613,8 +717,12 @@ process.stdin.on('data', chunk => {
       process.stderr.write('smac-mcp: invalid JSON line\n');
       continue;
     }
-    try { handle(request); }
-    catch (error) { respond(request && request.id, null, error); }
+    Promise.resolve(handle(request))
+      .catch(error => {
+        if (request && request.id !== undefined && request.id !== null) {
+          respond(request.id, null, error);
+        }
+      });
   }
 });
 process.stdin.on('end', () => { process.exit(0); });

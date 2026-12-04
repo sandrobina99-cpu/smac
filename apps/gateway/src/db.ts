@@ -37,6 +37,7 @@ export interface DbUserRecord {
   notes: string;
   auto_approve_handshake?: number;
   allow_host_subscriptions?: number;
+  trust_mode?: number;
   created_at: number;
   updated_at: number;
 }
@@ -244,6 +245,7 @@ export function openDatabase(dbPath: string, seed: SeedOptions): DatabaseSync {
 
   ensureColumn(db, 'users', 'auto_approve_handshake', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'users', 'allow_host_subscriptions', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'users', 'trust_mode', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'guest_devices', 'host_admin_node_id', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'guest_devices', 'host_admin_name', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'guest_devices', 'handshake_status', "TEXT NOT NULL DEFAULT 'connected'");

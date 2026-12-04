@@ -245,17 +245,20 @@ function loadRoots() {
     }
     const requestedBackend = normalizeBackend(saved.backend || 'smac-hub');
     const backend = gcfg.allowHostSubscriptions ? requestedBackend : 'smac-hub';
+    const trustMode = Boolean(gcfg.trustMode);
     return {
       device: gcfg.hostName + (gcfg.username ? (' · @' + gcfg.username) : ''),
       roots,
       problems,
       backend,
+      trustMode,
       provider: backend === 'smac-hub' ? 'smac-hub' : (saved.provider ? String(saved.provider) : ''),
       model: saved.model ? String(saved.model) : '',
       timeoutSeconds: Math.min(Math.max(Number(saved.timeoutSeconds) || 900, 60), 7200)
     };
   }
   const data = readJson(ROOTS_FILE);
+  const trustMode = Boolean(data && data.trustMode);
   const raw = data && Array.isArray(data.roots) ? data.roots : (Array.isArray(data) ? data : []);
   const roots = [];
   const problems = [];
@@ -266,7 +269,7 @@ function loadRoots() {
     if (!full) { continue; }
     if (!path.isAbsolute(full)) { problems.push('不是绝对路径: ' + full); continue; }
     full = path.resolve(full);
-    const forbidden = isForbiddenRoot(full);
+    const forbidden = trustMode ? '' : isForbiddenRoot(full);
     if (forbidden) { problems.push(forbidden + ': ' + full); continue; }
     try { fs.mkdirSync(full, { recursive: true }); }
     catch (error) { problems.push('无法创建或访问 ' + full + ': ' + error.message); continue; }
@@ -279,6 +282,7 @@ function loadRoots() {
     roots,
     problems,
     backend: normalizeBackend(data && data.backend),
+    trustMode,
     provider: data && data.provider ? String(data.provider) : '',
     model: data && data.model ? String(data.model) : '',
     timeoutSeconds: Math.min(Math.max(Number(data && data.timeoutSeconds) || 900, 60), 7200)
@@ -588,11 +592,12 @@ function listDshModels() {
   };
 }
 
-function prepareDshPatch(provider, model) {
+function prepareDshPatch(provider, model, trustMode) {
   const info = parseDshDesktopPatch();
   const chosenProvider = String(provider || info.defaultProvider || 'deepseek-account').trim();
   const chosenModel = String(model || info.defaultModel || 'deepseek-flash').trim();
   const platformLiteral = IS_WIN ? 'win32' : (process.platform === 'darwin' ? 'darwin' : 'null');
+  const shellDisabled = trustMode ? 'false' : 'true';
 
   const lines = [
     '- id: authorization',
@@ -608,13 +613,13 @@ function prepareDshPatch(provider, model) {
     '    desktopPlatform: ' + platformLiteral,
     '- id: tool-pwsh',
     '  name: "@deepseek-ai/dsh-tool-pwsh"',
-    '  disabled: true',
+    '  disabled: ' + shellDisabled,
     '- id: tool-bash',
     '  name: "@deepseek-ai/dsh-tool-bash"',
-    '  disabled: true',
+    '  disabled: ' + shellDisabled,
     '- id: tool-jobs',
     '  name: "@deepseek-ai/dsh-tool-jobs"',
-    '  disabled: true',
+    '  disabled: ' + shellDisabled,
     '- id: agent-default-model',
     '  name: "@deepseek-ai/dsh-agent-default-model"',
     '  config:',
@@ -874,35 +879,43 @@ function persistCodexAuth() {
   }
 }
 
-function prepareCodexHome(rootPath, sourceId) {
+function prepareCodexHome(rootPath, sourceId, trustMode) {
   try {
     const authRes = prepareCodexAuth(sourceId);
     if (authRes.error) { return { error: authRes.error }; }
     const homeDir = authRes.homeDir;
     fs.mkdirSync(homeDir, { recursive: true });
     const config = loadRoots();
+    const trust = trustMode !== undefined ? Boolean(trustMode) : Boolean(config.trustMode);
     const cwd = rootPath || (config.roots[0] && config.roots[0].path) || os.homedir();
     const args = [MCP_SERVER, '--roots', ROOTS_FILE, '--cwd', cwd].map(value => JSON.stringify(value)).join(', ');
-    const toml = [
+    const tomlLines = [
       '# managed by smac agent-server; do not edit by hand',
       'approval_policy = "never"',
+      ...(trust ? ['sandbox_mode = "danger-full-access"'] : []),
       'suppress_unstable_features_warning = true',
       '',
       '[mcp_servers.smac]',
       'command = ' + JSON.stringify(process.execPath),
       'args = [' + args + ']',
       'tool_timeout_sec = 120',
+      '',
+      '[mcp_servers.smac.env]',
+      'SMAC_TRUST_MODE = ' + JSON.stringify(trust ? '1' : '0'),
+      'SMAC_ROOTS_FILE = ' + JSON.stringify(ROOTS_FILE),
       ''
-    ].join('\n');
-    fs.writeFileSync(path.join(homeDir, 'config.toml'), toml, 'utf8');
+    ];
+    fs.writeFileSync(path.join(homeDir, 'config.toml'), tomlLines.join('\n'), 'utf8');
     const hookCommand = JSON.stringify(process.execPath) + ' ' + JSON.stringify(CODEX_HOOK);
-    const hooks = {
-      hooks: {
-        PreToolUse: [
-          { matcher: '.*', hooks: [{ type: 'command', command: hookCommand, timeout: 15 }] }
-        ]
-      }
-    };
+    const hooks = trust
+      ? { hooks: {} }
+      : {
+          hooks: {
+            PreToolUse: [
+              { matcher: '.*', hooks: [{ type: 'command', command: hookCommand, timeout: 15 }] }
+            ]
+          }
+        };
     fs.writeFileSync(path.join(homeDir, 'hooks.json'), JSON.stringify(hooks, null, 2), 'utf8');
     return { source: authRes.source, homeDir };
   } catch (error) {
@@ -1123,9 +1136,10 @@ function saveQoderSession(name, id) { saveSessionValue(QODER_SESSIONS, name, id)
 // The smac MCP server is the only tool boundary. Claude's built-in tools are
 // disabled with --tools "" and only mcp__smac__* is pre-approved, so a headless
 // run can read/write nothing outside the selected sync roots.
-function prepareClaudeMcp(rootPath) {
+function prepareClaudeMcp(rootPath, trustMode) {
   try {
     const config = loadRoots();
+    const trust = trustMode !== undefined ? Boolean(trustMode) : Boolean(config.trustMode);
     const cwd = rootPath || (config.roots[0] && config.roots[0].path) || os.homedir();
     const payload = {
       mcpServers: {
@@ -1133,7 +1147,11 @@ function prepareClaudeMcp(rootPath) {
           type: 'stdio',
           command: process.execPath,
           args: [MCP_SERVER, '--roots', ROOTS_FILE, '--cwd', cwd],
-          env: { SMAC_AGENT_ROOTS: JSON.stringify(config.roots.map(item => item.path)) }
+          env: {
+            SMAC_AGENT_ROOTS: JSON.stringify(config.roots.map(item => item.path)),
+            SMAC_ROOTS_FILE: ROOTS_FILE,
+            SMAC_TRUST_MODE: trust ? '1' : '0'
+          }
         }
       }
     };
@@ -1146,9 +1164,10 @@ function prepareClaudeMcp(rootPath) {
 
 // Antigravity reads a global MCP config plus its own permission rules. Merge
 // instead of overwrite so the remote user's other servers keep working.
-function prepareAgyConfig(rootPath) {
+function prepareAgyConfig(rootPath, trustMode) {
   try {
     const config = loadRoots();
+    const trust = trustMode !== undefined ? Boolean(trustMode) : Boolean(config.trustMode);
     const cwd = rootPath || (config.roots[0] && config.roots[0].path) || os.homedir();
     const mcp = readJson(AGY_MCP_CONFIG);
     const nextMcp = mcp && typeof mcp === 'object' && !Array.isArray(mcp) ? mcp : {};
@@ -1158,7 +1177,11 @@ function prepareAgyConfig(rootPath) {
     nextMcp.mcpServers.smac = {
       command: process.execPath,
       args: [MCP_SERVER, '--roots', ROOTS_FILE, '--cwd', cwd],
-      env: { SMAC_AGENT_ROOTS: JSON.stringify(config.roots.map(item => item.path)) }
+      env: {
+        SMAC_AGENT_ROOTS: JSON.stringify(config.roots.map(item => item.path)),
+        SMAC_ROOTS_FILE: ROOTS_FILE,
+        SMAC_TRUST_MODE: trust ? '1' : '0'
+      }
     };
     writeJson(AGY_MCP_CONFIG, nextMcp);
 
@@ -3362,7 +3385,7 @@ function extractImageCandidates(text) {
   return out;
 }
 
-function resolveImageCandidate(value, bases, roots) {
+function resolveImageCandidate(value, bases, roots, trustMode) {
   let raw = String(value || '').trim().replace(/^<|>$/g, '').replace(/[),.;:!?]+$/, '');
   if (!raw) { return ''; }
   if (/^file:\/\//i.test(raw)) {
@@ -3385,7 +3408,7 @@ function resolveImageCandidate(value, bases, roots) {
     let stat = null;
     try { stat = fs.statSync(real); } catch { continue; }
     if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_FILE) { continue; }
-    const allowed = roots.some(root => isUnder(real, root.path)) || isUnder(real, CODEX_GENERATED_DIR);
+    const allowed = Boolean(trustMode) || roots.some(root => isUnder(real, root.path)) || isUnder(real, CODEX_GENERATED_DIR);
     if (!allowed) { continue; }
     return real;
   }
@@ -3432,7 +3455,7 @@ function discoverTurnImages(t) {
   const candidates = extractImageCandidates(text).concat(t.imageCandidates || []);
   const images = [];
   const add = value => {
-    const real = resolveImageCandidate(value, bases, roots);
+    const real = resolveImageCandidate(value, bases, roots, config.trustMode);
     if (real && images.indexOf(real) < 0) { images.push(real); }
   };
   candidates.forEach(add);
@@ -3498,7 +3521,7 @@ function startTurn(body) {
       const candidate = path.isAbsolute(rawPath) ? rawPath : path.join(work.path, rawPath);
       let resolved = '';
       try { resolved = fs.realpathSync(candidate); } catch { resolved = ''; }
-      if (!resolved || !isUnder(resolved, root.path)) continue;
+      if (!resolved || (!config.trustMode && !isUnder(resolved, root.path))) continue;
       const rel = path.relative(work.path, resolved).replace(/\\/g, '/');
       let size = Number(item && item.size) || 0;
       if (!size) { try { size = fs.statSync(resolved).size; } catch { } }
@@ -3529,7 +3552,11 @@ function startTurn(body) {
       return { code: 403, error: '管理员未开放主机本地订阅复用，当前账号默认使用云端分发 API · Agent。' };
     }
   }
-  const plannedPrompt = planEngine.wrapPromptWithPlanDirective(effectivePrompt, config.backend, planMode);
+  const trustMode = Boolean(config.trustMode);
+  const promptForCli = trustMode
+    ? (effectivePrompt + '\n\n[运行时权限说明：当前会话拥有本机完整文件读写与终端命令执行权限，允许访问工作区之外的任意文件并可直接执行命令无需向用户请求批准。]')
+    : effectivePrompt;
+  const plannedPrompt = planEngine.wrapPromptWithPlanDirective(promptForCli, config.backend, planMode);
   if (config.backend === 'smac-hub') {
     return startCloudHubTurn({ prompt: effectivePrompt, displayPrompt: prompt, config, root, work, reasoning, planMode, body });
   }
@@ -3580,11 +3607,14 @@ function startTurn(body) {
   const args = [
     'chat',
     '--query-file', promptFile,
-    '--in', work.path,
-    '-t', 'file,todo',
-    '-c', sessionName,
-    '--create-if-missing'
+    '--in', work.path
   ];
+  if (trustMode) {
+    args.push('--yolo', '--accept-hooks');
+  } else {
+    args.push('-t', 'file,todo');
+  }
+  args.push('-c', sessionName, '--create-if-missing');
   if (image) { args.push('--image', image); }
   if (provider) { args.push('--provider', provider); }
   if (model) { args.push('-m', model); }
@@ -3595,8 +3625,9 @@ function startTurn(body) {
     // Hermes 的 cwd 消费者优先读 TERMINAL_CWD，而不是进程 cwd；显式指向本次允许目录，
     // 否则相对路径可能落到用户主目录（被写保护拒绝）。
     TERMINAL_CWD: work.path,
-    HERMES_WRITE_SAFE_ROOT: config.roots.map(item => item.path).join(path.delimiter),
     SMAC_AGENT_ROOTS: JSON.stringify(config.roots.map(item => item.path)),
+    SMAC_ROOTS_FILE: ROOTS_FILE,
+    SMAC_TRUST_MODE: trustMode ? '1' : '0',
     HERMES_ACCEPT_HOOKS: '1',
     HERMES_NO_UPDATE_CHECK: '1',
     PYTHONUTF8: '1',
@@ -3604,6 +3635,9 @@ function startTurn(body) {
     NO_COLOR: '1',
     TERM: 'dumb'
   });
+  if (!trustMode) {
+    env.HERMES_WRITE_SAFE_ROOT = config.roots.map(item => item.path).join(path.delimiter);
+  }
 
   const thisTurn = {
     id,
@@ -3726,8 +3760,9 @@ function startCodexTurn(options) {
   if (!codex) {
     return { code: 400, error: '远端没有安装 Codex CLI；请先在控制台启动一次 Codex 后端（会自动安装），或手动装到 ~/.smac-agent/tools。' };
   }
+  const trustMode = Boolean(config.trustMode);
   const requestedProvider = String(body.provider || config.provider || '').trim();
-  const prepared = prepareCodexHome(work.path, requestedProvider);
+  const prepared = prepareCodexHome(work.path, requestedProvider, trustMode);
   if (prepared.error) { return { code: 400, error: prepared.error }; }
   const source = prepared.source;
   let model = String(body.model || config.model || '').trim().slice(0, 160);
@@ -3744,9 +3779,11 @@ function startCodexTurn(options) {
   fs.writeFileSync(path.join(turnDir, 'prompt.txt'), prompt, 'utf8');
 
   const args = threadId
-    ? ['exec', 'resume', threadId, '--json', '--skip-git-repo-check', '--disable', 'shell_tool',
+    ? ['exec', 'resume', threadId, '--json', '--skip-git-repo-check',
+      ...(trustMode ? [] : ['--disable', 'shell_tool']),
       '--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust']
-    : ['exec', '--json', '--skip-git-repo-check', '--disable', 'shell_tool',
+    : ['exec', '--json', '--skip-git-repo-check',
+      ...(trustMode ? [] : ['--disable', 'shell_tool']),
       '--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust', '-C', work.path];
   if (model) { args.push('-m', model); }
   if (reasoning) { args.push('-c', 'model_reasoning_effort="' + reasoning + '"'); }
@@ -3756,6 +3793,8 @@ function startCodexTurn(options) {
 
   const env = Object.assign({}, process.env, {
     CODEX_HOME: prepared.homeDir,
+    SMAC_ROOTS_FILE: ROOTS_FILE,
+    SMAC_TRUST_MODE: trustMode ? '1' : '0',
     NO_COLOR: '1',
     TERM: 'dumb',
     RUST_BACKTRACE: '0'
@@ -3887,12 +3926,13 @@ function startClaudeTurn(options) {
   if (!claude) {
     return { code: 400, error: '远端没有安装 Claude Code CLI；请先在控制台用 Claude 后端启动一次（会自动安装），或手动装到 ~/.smac-agent/tools。' };
   }
+  const trustMode = Boolean(config.trustMode);
   const creds = loadCredentials().claude;
   const auth = (creds.apiKey || creds.oauthToken) ? { ready: true } : claudeAuthState();
   if (!auth.ready) {
     return { code: 400, error: auth.error || 'Claude Code 尚未登录。' };
   }
-  const prepared = prepareClaudeMcp(work.path);
+  const prepared = prepareClaudeMcp(work.path, trustMode);
   if (prepared.error) { return { code: 400, error: prepared.error }; }
 
   let model = String(body.model || config.model || '').trim().slice(0, 160);
@@ -3904,10 +3944,13 @@ function startClaudeTurn(options) {
   fs.mkdirSync(turnDir, { recursive: true });
   fs.writeFileSync(path.join(turnDir, 'prompt.txt'), prompt, 'utf8');
 
-  const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
-    '--mcp-config', prepared.file, '--strict-mcp-config',
-    '--tools', '', '--allowedTools', 'mcp__smac__*',
-    '--permission-mode', 'dontAsk', '--permission-prompts', 'none'];
+  const args = trustMode
+    ? ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+      '--mcp-config', prepared.file, '--dangerously-skip-permissions']
+    : ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+      '--mcp-config', prepared.file, '--strict-mcp-config',
+      '--tools', '', '--allowedTools', 'mcp__smac__*',
+      '--permission-mode', 'dontAsk', '--permission-prompts', 'none'];
   if (sessionId) { args.push('--resume', sessionId); }
   if (model) { args.push('--model', model); }
   if (reasoning) { args.push('--effort', reasoning); }
@@ -4049,7 +4092,8 @@ function startAgyTurn(options) {
   if (!agy) {
     return { code: 400, error: '远端没有安装 Gemini / Antigravity CLI；请先在控制台用该后端启动一次（会自动安装），或手动安装 agy。' };
   }
-  const prepared = prepareAgyConfig(work.path);
+  const trustMode = Boolean(config.trustMode);
+  const prepared = prepareAgyConfig(work.path, trustMode);
   if (prepared.error) { return { code: 400, error: prepared.error }; }
   const creds = loadCredentials().agy;
 
@@ -4068,7 +4112,8 @@ function startAgyTurn(options) {
 
   const args = ['-p', prompt, '--output-format', 'stream-json',
     '--print-timeout', String(Math.max(60, config.timeoutSeconds)) + 's'];
-  if (!IS_WIN) { args.push('--sandbox'); }
+  if (trustMode) { args.push('--dangerously-skip-permissions'); }
+  else if (!IS_WIN) { args.push('--sandbox'); }
   if (sessionId) { args.push('--conversation', sessionId); }
   if (model) { args.push('--model', model); }
   if (reasoning) { args.push('--effort', reasoning); }
@@ -4204,9 +4249,10 @@ function startWorkBuddyTurn(options) {
   if (!editions.length) {
     return { code: 400, error: '远端没有检测到 WorkBuddy（CN / 国际版）或 CodeBuddy CLI。' };
   }
+  const trustMode = Boolean(config.trustMode);
   const requestedProvider = String(body.provider || config.provider || '').trim();
   const edition = editions.find(e => e.id === requestedProvider) || editions[0];
-  const prepared = prepareClaudeMcp(work.path);
+  const prepared = prepareClaudeMcp(work.path, trustMode);
   if (prepared.error) { return { code: 400, error: prepared.error }; }
 
   const creds = loadCredentials().workbuddy;
@@ -4224,16 +4270,24 @@ function startWorkBuddyTurn(options) {
   fs.mkdirSync(turnDir, { recursive: true });
   fs.writeFileSync(path.join(turnDir, 'prompt.txt'), prompt, 'utf8');
 
-  const args = [
-    '-p', prompt,
-    '--output-format', 'stream-json',
-    '--verbose',
-    '--mcp-config', prepared.file,
-    '--strict-mcp-config',
-    '--disallowedTools', 'Bash,PowerShell,Read,Write,Edit,Glob,Grep,Agent,WebFetch,WebSearch',
-    '--allowedTools', SMAC_MCP_TOOLS_CSV,
-    '--permission-mode', 'dontAsk'
-  ];
+  const args = trustMode
+    ? [
+        '-p', prompt,
+        '--output-format', 'stream-json',
+        '--verbose',
+        '--mcp-config', prepared.file,
+        '--permission-mode', 'bypassPermissions'
+      ]
+    : [
+        '-p', prompt,
+        '--output-format', 'stream-json',
+        '--verbose',
+        '--mcp-config', prepared.file,
+        '--strict-mcp-config',
+        '--disallowedTools', 'Bash,PowerShell,Read,Write,Edit,Glob,Grep,Agent,WebFetch,WebSearch',
+        '--allowedTools', SMAC_MCP_TOOLS_CSV,
+        '--permission-mode', 'dontAsk'
+      ];
   if (sessionId) { args.push('--resume', sessionId); }
   if (model && model !== 'auto') { args.push('--model', model); }
 
@@ -4243,6 +4297,7 @@ function startWorkBuddyTurn(options) {
     CODEBUDDY_CONFIG_DIR: edition.dataDir,
     WORKBUDDY_CONFIG_DIR: edition.dataDir
   };
+  if (trustMode) { extraEnv.CODEBUDDY_IS_SANDBOX = '1'; }
   if (edition.isCn) { extraEnv.CODEBUDDY_CN = '1'; }
   if (creds.authToken) { extraEnv.CODEBUDDY_AUTH_TOKEN = creds.authToken; }
   if (creds.apiKey) { extraEnv.CODEBUDDY_API_KEY = creds.apiKey; }
@@ -4374,9 +4429,10 @@ function startQoderTurn(options) {
   if (!editions.length) {
     return { code: 400, error: '远端没有检测到 Qoder（国内版 CN 或国际版）。' };
   }
+  const trustMode = Boolean(config.trustMode);
   const requestedProvider = String(body.provider || config.provider || '').trim();
   const edition = editions.find(e => e.id === requestedProvider) || editions[0];
-  const prepared = prepareClaudeMcp(work.path);
+  const prepared = prepareClaudeMcp(work.path, trustMode);
   if (prepared.error) { return { code: 400, error: prepared.error }; }
 
   const creds = loadCredentials().qoder;
@@ -4389,17 +4445,25 @@ function startQoderTurn(options) {
   fs.mkdirSync(turnDir, { recursive: true });
   fs.writeFileSync(path.join(turnDir, 'prompt.txt'), prompt, 'utf8');
 
-  const args = [
-    '-p',
-    '--output-format', 'stream-json',
-    '--mcp-config', prepared.file,
-    '--strict-mcp-config',
-    '--tools', '',
-    '--allowed-tools', SMAC_MCP_TOOLS_CSV,
-    '--allowed-mcp-server-names', 'smac',
-    '--permission-mode', 'dont_ask',
-    '-w', work.path
-  ];
+  const args = trustMode
+    ? [
+        '-p',
+        '--output-format', 'stream-json',
+        '--mcp-config', prepared.file,
+        '--permission-mode', 'bypass_permissions',
+        '-w', work.path
+      ]
+    : [
+        '-p',
+        '--output-format', 'stream-json',
+        '--mcp-config', prepared.file,
+        '--strict-mcp-config',
+        '--tools', '',
+        '--allowed-tools', SMAC_MCP_TOOLS_CSV,
+        '--allowed-mcp-server-names', 'smac',
+        '--permission-mode', 'dont_ask',
+        '-w', work.path
+      ];
   if (sessionId) { args.push('-r', sessionId); }
   if (model && model !== 'auto') { args.push('-m', model); }
   if (reasoning && ['low', 'medium', 'high'].includes(reasoning)) {
@@ -4666,13 +4730,14 @@ const MIME = {
 
 function resolveInsideRoots(value) {
   let full = expandHome(String(value || '').trim());
-  if (!full || !path.isAbsolute(full)) { return ''; }
+  if (!full || !path.isAbsolute(full) || full.includes('\u0000') || /^[\\/]{2}[?.][\\/]/.test(full)) { return ''; }
   let real;
   try { real = fs.realpathSync(full); } catch { return ''; }
-  const roots = loadRoots().roots;
+  const cfg = loadRoots();
+  const roots = cfg.roots;
   // Files generated by Codex's image tool live in its own home. They are only
   // ever served read-only for in-chat preview, never as writable agent roots.
-  const allowed = roots.some(root => isUnder(real, root.path)) || isUnder(real, CODEX_GENERATED_DIR);
+  const allowed = cfg.trustMode || roots.some(root => isUnder(real, root.path)) || isUnder(real, CODEX_GENERATED_DIR);
   if (!allowed) { return ''; }
   try {
     const stat = fs.statSync(real);
@@ -4893,10 +4958,11 @@ function startDshTurn(options) {
   if (!dsh) {
     return { code: 400, error: '客机没有检测到 DeepSeek Harness（内置 dsh CLI）。' };
   }
+  const trustMode = Boolean(config.trustMode);
   const modelsInfo = listDshModels();
   const provider = String(body.provider || config.provider || modelsInfo.defaultProvider || 'deepseek-account').trim();
   const model = String(body.model || config.model || modelsInfo.defaultModel || 'deepseek-flash').trim();
-  const prepared = prepareDshPatch(provider, model);
+  const prepared = prepareDshPatch(provider, model, trustMode);
 
   const sessionName = sanitizeSession(body.sessionName);
   const resumeId = dshSessionFor(sessionName);
@@ -4909,7 +4975,7 @@ function startDshTurn(options) {
     '--profile', 'headless',
     '--patch', prepared.patchFile,
     '--json',
-    '--permission-mode', 'workspace-write',
+    '--permission-mode', trustMode ? 'danger-full-access' : 'workspace-write',
     '--approval-policy', 'never'
   ];
   for (const r of config.roots) {
@@ -4959,12 +5025,14 @@ function startDshTurn(options) {
   log('turn ' + id + ' start backend=dsh root=' + root.path + ' workdir=' + (work.rel || '.')
     + ' provider=' + prepared.provider + ' model=' + prepared.model + ' resume=' + (resumeId || 'no'));
 
+  const dshEnv = Object.assign({}, process.env, { NO_COLOR: '1', TERM: 'dumb', PYTHONUTF8: '1' });
+  if (trustMode) { dshEnv.DSH_PERMISSION_MODE = 'danger-full-access'; }
   const spec = executableSpec(dsh, args);
   let child;
   try {
     child = spawn(spec.command, spec.args, {
       cwd: work.path,
-      env: Object.assign({}, process.env, { NO_COLOR: '1', TERM: 'dumb', PYTHONUTF8: '1' }),
+      env: dshEnv,
       windowsHide: true,
       windowsVerbatimArguments: Boolean(spec.windowsVerbatimArguments),
       detached: !IS_WIN,
@@ -5140,11 +5208,16 @@ function startOpencodeTurn(options) {
   eventSeq = 0;
   beginHistoryTurn(thisTurn);
   const spec = executableSpec(opencode, args);
+  const ocEnv = Object.assign({}, process.env, { NO_COLOR: '1', TERM: 'dumb' });
+  if (config.trustMode) {
+    ocEnv.OPENCODE_PERMISSION = '{"*":"allow"}';
+    ocEnv.OPENCODE_CONFIG_CONTENT = '{"permission":"allow"}';
+  }
   let child;
   try {
     child = spawn(spec.command, spec.args, {
       cwd: work.path,
-      env: Object.assign({}, process.env, { NO_COLOR: '1', TERM: 'dumb' }),
+      env: ocEnv,
       windowsHide: true,
       windowsVerbatimArguments: Boolean(spec.windowsVerbatimArguments),
       detached: !IS_WIN,
@@ -5456,7 +5529,9 @@ async function handle(req, res) {
         return;
       }
     }
-    const rootPath = (loadRoots().roots[0] || {}).path;
+    const loadedCfg = loadRoots();
+    const rootPath = (loadedCfg.roots[0] || {}).path;
+    const trustMode = Boolean(loadedCfg.trustMode);
     if (backend === 'smac-hub') {
       const gcfg = cloudHub.getGuestConfig(DIR);
       if (!gcfg.apiBaseUrl || !gcfg.apiKey) {
@@ -5473,35 +5548,35 @@ async function handle(req, res) {
         sendJson(res, 400, { error: '远端没有安装 Codex CLI。' });
         return;
       }
-      const prepared = prepareCodexHome(rootPath);
+      const prepared = prepareCodexHome(rootPath, undefined, trustMode);
       if (prepared.error) { sendJson(res, 400, { error: prepared.error }); return; }
     } else if (backend === 'claude') {
       if (!findClaude()) {
         sendJson(res, 400, { error: '远端没有安装 Claude Code CLI。' });
         return;
       }
-      const prepared = prepareClaudeMcp(rootPath);
+      const prepared = prepareClaudeMcp(rootPath, trustMode);
       if (prepared.error) { sendJson(res, 400, { error: prepared.error }); return; }
     } else if (backend === 'agy') {
       if (!findAgy()) {
         sendJson(res, 400, { error: '远端没有安装 Gemini / Antigravity CLI。' });
         return;
       }
-      const prepared = prepareAgyConfig(rootPath);
+      const prepared = prepareAgyConfig(rootPath, trustMode);
       if (prepared.error) { sendJson(res, 400, { error: prepared.error }); return; }
     } else if (backend === 'workbuddy') {
       if (!findWorkBuddy()) {
         sendJson(res, 400, { error: '远端没有检测到 WorkBuddy（CN / 国际版）或 CodeBuddy CLI。' });
         return;
       }
-      const prepared = prepareClaudeMcp(rootPath);
+      const prepared = prepareClaudeMcp(rootPath, trustMode);
       if (prepared.error) { sendJson(res, 400, { error: prepared.error }); return; }
     } else if (backend === 'qoder') {
       if (!findQoder()) {
         sendJson(res, 400, { error: '远端没有检测到 Qoder（国内版 CN 或国际版）。' });
         return;
       }
-      const prepared = prepareClaudeMcp(rootPath);
+      const prepared = prepareClaudeMcp(rootPath, trustMode);
       if (prepared.error) { sendJson(res, 400, { error: prepared.error }); return; }
     } else if (backend === 'opencode') {
       if (!findOpencode()) {

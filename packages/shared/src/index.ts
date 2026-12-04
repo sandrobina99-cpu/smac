@@ -100,6 +100,7 @@ export interface GuestDeviceBinding {
   sandboxWorkspaceDir?: string;
   sandboxReady?: boolean;
   allowHostSubscriptions?: boolean;
+  trustMode?: boolean;
   env?: Record<string, unknown> | null;
   lastSeenAt: number;
   createdAt: number;
@@ -135,6 +136,7 @@ export interface AdminUserRow {
   deviceCount?: number;
   autoApproveHandshake?: boolean;
   allowHostSubscriptions?: boolean;
+  trustMode?: boolean;
 }
 
 export interface UsageLogRow {

@@ -3176,6 +3176,125 @@ body.auth-locked #termDock {
 }
 .hub-bound-chip.pending .dot { background: #fbbf24; }
 
+/* ---------- Agent 信任模式（仅管理端可见） ---------- */
+.trust-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(148, 163, 184, 0.12);
+  color: #cbd5e1;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+}
+.trust-mode-pill.on {
+  background: rgba(244, 63, 94, 0.16);
+  color: #fda4af;
+  border-color: rgba(244, 63, 94, 0.42);
+}
+
+.trust-mode-card {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(15, 23, 42, 0.45);
+  transition: border-color 0.2s, background 0.2s;
+}
+.trust-mode-card.on {
+  border-color: rgba(244, 63, 94, 0.46);
+  background: linear-gradient(145deg, rgba(244, 63, 94, 0.11), rgba(245, 158, 11, 0.06));
+}
+.trust-mode-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.trust-mode-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 640;
+  color: var(--text);
+}
+.trust-mode-desc {
+  margin: 7px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.trust-mode-card.on .trust-mode-desc {
+  color: #fecdd3;
+}
+
+.host-trust-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(255, 255, 255, 0.028);
+  font-size: 11.8px;
+}
+.host-trust-box.on {
+  border-color: rgba(244, 63, 94, 0.42);
+  background: linear-gradient(145deg, rgba(244, 63, 94, 0.1), rgba(245, 158, 11, 0.05));
+}
+.host-trust-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+}
+.host-trust-info b {
+  color: var(--text);
+  font-weight: 620;
+}
+
+.guest-sandbox-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.guest-trust-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 6px;
+  margin-top: 2px;
+  border-top: 1px dashed rgba(148, 163, 184, 0.24);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.guest-trust-row.on {
+  border-top-color: rgba(244, 63, 94, 0.35);
+  color: #fecdd3;
+}
+.guest-trust-row b {
+  color: #e2e8f0;
+  font-weight: 620;
+}
+.guest-trust-row.on b {
+  color: #fda4af;
+}
+
+.trust-check-row input:checked {
+  accent-color: #f43f5e;
+}
+.trust-check-row span {
+  color: #e2e8f0;
+}
+
+
 
 
 

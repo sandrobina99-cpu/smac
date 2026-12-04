@@ -21,6 +21,7 @@ interface JoinedGuestDeviceRow extends DbGuestDeviceRecord {
   account_display_name: string;
   account_enabled: number;
   account_allow_host_subscriptions?: number;
+  account_trust_mode?: number;
 }
 
 export interface UpsertGuestDeviceInput {
@@ -50,7 +51,11 @@ function sanitizeSshPublicKey(raw: unknown): string {
   return line;
 }
 
-function mapDeviceRow(row: JoinedGuestDeviceRow, masterKey?: Buffer): GuestDeviceBinding {
+function mapDeviceRow(
+  row: JoinedGuestDeviceRow,
+  masterKey?: Buffer,
+  includeAdminOnly = true,
+): GuestDeviceBinding {
   let env: Record<string, unknown> | null = null;
   if (row.env_json) {
     try {
@@ -111,6 +116,7 @@ function mapDeviceRow(row: JoinedGuestDeviceRow, masterKey?: Buffer): GuestDevic
     sandboxWorkspaceDir: row.sandbox_workspace_dir || '',
     sandboxReady: Number(row.sandbox_ready) === 1,
     allowHostSubscriptions: Number(row.account_allow_host_subscriptions) === 1,
+    ...(includeAdminOnly ? { trustMode: Number(row.account_trust_mode) === 1 } : {}),
     env,
     lastSeenAt: Number(row.last_seen_at) || 0,
     createdAt: Number(row.created_at) || 0,
@@ -122,6 +128,7 @@ export function listAllBoundDevices(
   db: DatabaseSync,
   filterUserId?: number | null,
   masterKey?: Buffer,
+  includeAdminOnly = true,
 ): GuestDeviceBinding[] {
   const baseSql = `
     SELECT
@@ -129,7 +136,8 @@ export function listAllBoundDevices(
       u.username AS account_username,
       u.display_name AS account_display_name,
       u.enabled AS account_enabled,
-      u.allow_host_subscriptions AS account_allow_host_subscriptions
+      u.allow_host_subscriptions AS account_allow_host_subscriptions,
+      u.trust_mode AS account_trust_mode
     FROM guest_devices g
     INNER JOIN users u ON u.id = g.user_id
   `;
@@ -140,21 +148,23 @@ export function listAllBoundDevices(
     : (db
         .prepare(`${baseSql} ORDER BY g.connected DESC, g.last_seen_at DESC`)
         .all() as unknown as JoinedGuestDeviceRow[]);
-  return rows.map((row) => mapDeviceRow(row, masterKey));
+  return rows.map((row) => mapDeviceRow(row, masterKey, includeAdminOnly));
 }
 
 export function listBoundDevicesForUser(
   db: DatabaseSync,
   user: Pick<DbUserRecord, 'id'>,
   masterKey?: Buffer,
+  includeAdminOnly = true,
 ): GuestDeviceBinding[] {
-  return listAllBoundDevices(db, user.id, masterKey);
+  return listAllBoundDevices(db, user.id, masterKey, includeAdminOnly);
 }
 
 export function getBoundDeviceById(
   db: DatabaseSync,
   deviceId: string,
   masterKey?: Buffer,
+  includeAdminOnly = true,
 ): GuestDeviceBinding | null {
   const row = db
     .prepare(
@@ -163,13 +173,14 @@ export function getBoundDeviceById(
          u.username AS account_username,
          u.display_name AS account_display_name,
          u.enabled AS account_enabled,
-         u.allow_host_subscriptions AS account_allow_host_subscriptions
+         u.allow_host_subscriptions AS account_allow_host_subscriptions,
+         u.trust_mode AS account_trust_mode
        FROM guest_devices g
        INNER JOIN users u ON u.id = g.user_id
        WHERE g.id = ?`,
     )
     .get(deviceId) as unknown as JoinedGuestDeviceRow | undefined;
-  return row ? mapDeviceRow(row, masterKey) : null;
+  return row ? mapDeviceRow(row, masterKey, includeAdminOnly) : null;
 }
 
 export function upsertBoundDevice(
@@ -279,7 +290,7 @@ export function upsertBoundDevice(
     );
   }
 
-  return getBoundDeviceById(db, id)!;
+  return getBoundDeviceById(db, id, undefined, options.isAdmin)!;
 }
 
 export function reassignDeviceAccount(
@@ -307,6 +318,7 @@ export function markDeviceDisconnected(
   db: DatabaseSync,
   deviceId: string,
   ownerUserId?: number,
+  includeAdminOnly = true,
 ): GuestDeviceBinding | null {
   const existing = db
     .prepare('SELECT * FROM guest_devices WHERE id = ?')
@@ -324,7 +336,7 @@ export function markDeviceDisconnected(
          updated_at = ?
      WHERE id = ?`,
   ).run(now, deviceId);
-  return getBoundDeviceById(db, deviceId);
+  return getBoundDeviceById(db, deviceId, undefined, includeAdminOnly);
 }
 
 export function deleteBoundDevice(
@@ -610,7 +622,7 @@ export function requestClientHandshake(
        WHERE id = ?`,
     ).run(node.id, node.nodeName, auto ? 'connected' : 'pending', Date.now(), device.id);
   }
-  return getBoundDeviceById(db, device.id, masterKey)!;
+  return getBoundDeviceById(db, device.id, masterKey, false)!;
 }
 
 export function reviewHandshake(
@@ -718,7 +730,7 @@ export function ackDeviceCommand(
     }
   }
   if (pending && result.commandId && pending.id !== result.commandId) {
-    return getBoundDeviceById(db, deviceId);
+    return getBoundDeviceById(db, deviceId, undefined, false);
   }
   const now = Date.now();
   if (result.status === 'applied' && pending) {
@@ -745,5 +757,5 @@ export function ackDeviceCommand(
   } else {
     db.prepare('UPDATE guest_devices SET pending_command_json = NULL, updated_at = ? WHERE id = ?').run(now, deviceId);
   }
-  return getBoundDeviceById(db, deviceId);
+  return getBoundDeviceById(db, deviceId, undefined, false);
 }

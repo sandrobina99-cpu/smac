@@ -137,11 +137,11 @@ function killSandboxChild(entry) {
   entry.child = null;
 }
 
-async function ensureSandboxRunning({ username, safeUser, hostName, apiBaseUrl, apiKey, allowHostSubscriptions }) {
+async function ensureSandboxRunning({ username, safeUser, hostName, apiBaseUrl, apiKey, allowHostSubscriptions, trustMode }) {
   const dirs = ensureUserDirs(safeUser);
   const alloc = allocateForUser(safeUser);
 
-  // Always write live guest-config.json so key rotations or allowHostSubscriptions toggles apply immediately
+  // Always write live guest-config.json so key rotations, allowHostSubscriptions, or trustMode toggles apply immediately
   writeJsonAtomic(path.join(dirs.agentDir, 'guest-config.json'), {
     username,
     safeUser,
@@ -150,6 +150,7 @@ async function ensureSandboxRunning({ username, safeUser, hostName, apiBaseUrl, 
     apiBaseUrl,
     apiKey,
     allowHostSubscriptions: Boolean(allowHostSubscriptions),
+    trustMode: Boolean(trustMode),
     updatedAt: Date.now()
   });
 
@@ -158,6 +159,7 @@ async function ensureSandboxRunning({ username, safeUser, hostName, apiBaseUrl, 
     const alive = await checkSandboxHealth(existing.port, existing.token);
     if (alive) {
       existing.allowHostSubscriptions = Boolean(allowHostSubscriptions);
+      existing.trustMode = Boolean(trustMode);
       return existing;
     }
     killSandboxChild(existing);
@@ -176,6 +178,7 @@ async function ensureSandboxRunning({ username, safeUser, hostName, apiBaseUrl, 
       port: alloc.port,
       token: alloc.token,
       allowHostSubscriptions: Boolean(allowHostSubscriptions),
+      trustMode: Boolean(trustMode),
       child: null,
       startedAt: new Date().toISOString(),
       deviceIds: new Set()
@@ -194,7 +197,8 @@ async function ensureSandboxRunning({ username, safeUser, hostName, apiBaseUrl, 
     SMAC_GUEST_TOKEN: alloc.token,
     SMAC_GUEST_API_BASE_URL: apiBaseUrl,
     SMAC_GUEST_API_KEY: apiKey,
-    SMAC_GUEST_ALLOW_HOST_SUBS: allowHostSubscriptions ? '1' : '0'
+    SMAC_GUEST_ALLOW_HOST_SUBS: allowHostSubscriptions ? '1' : '0',
+    SMAC_GUEST_TRUST_MODE: trustMode ? '1' : '0'
   });
 
   const child = spawn(process.execPath, [AGENT_SERVER_SCRIPT, '--port', String(alloc.port)], {
@@ -213,6 +217,7 @@ async function ensureSandboxRunning({ username, safeUser, hostName, apiBaseUrl, 
     port: alloc.port,
     token: alloc.token,
     allowHostSubscriptions: Boolean(allowHostSubscriptions),
+    trustMode: Boolean(trustMode),
     child,
     startedAt: new Date().toISOString(),
     deviceIds: new Set()
@@ -331,6 +336,7 @@ async function runReconcile({ localAdminNodeId, hostName, gatewayDevices, gatewa
 
     const apiKey = (userObj && userObj.apiKey) || '';
     const allowHostSubs = userObj ? Boolean(userObj.allowHostSubscriptions) : Boolean(gd.allowHostSubscriptions);
+    const trustMode = userObj ? Boolean(userObj.trustMode) : Boolean(gd.trustMode);
 
     try {
       const sb = await ensureSandboxRunning({
@@ -339,7 +345,8 @@ async function runReconcile({ localAdminNodeId, hostName, gatewayDevices, gatewa
         hostName: hostName || os.hostname().replace(/\.local$/i, ''),
         apiBaseUrl,
         apiKey,
-        allowHostSubscriptions: allowHostSubs
+        allowHostSubscriptions: allowHostSubs,
+        trustMode
       });
       desiredUsers.add(safeUser);
       desiredDeviceIds.add(gd.id);
@@ -419,6 +426,7 @@ function getPublicSandboxes() {
       port: entry.port,
       running: Boolean(entry.child ? (entry.child.exitCode == null && !entry.child.killed) : true),
       allowHostSubscriptions: Boolean(entry.allowHostSubscriptions),
+      trustMode: Boolean(entry.trustMode),
       startedAt: entry.startedAt
     };
   }

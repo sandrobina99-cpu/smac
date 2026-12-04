@@ -203,7 +203,8 @@ function syncGuestDevicesFromList(gwDevices) {
       sandboxPort: Number(gd.sandboxPort) || 0,
       sandboxWorkspaceDir: gd.sandboxWorkspaceDir || '',
       sandboxReady: Boolean(gd.sandboxReady),
-      allowHostSubscriptions: Boolean(gd.allowHostSubscriptions)
+      allowHostSubscriptions: Boolean(gd.allowHostSubscriptions),
+      trustMode: Boolean(gd.trustMode)
     };
     const match = local.find(ld =>
       !ld.isAdminNode && (

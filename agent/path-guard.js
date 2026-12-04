@@ -105,6 +105,25 @@ function collectCandidates(toolName, input) {
   return out;
 }
 
+function isTrustMode() {
+  if (process.env.SMAC_TRUST_MODE === '1') { return true; }
+  const dirFromHermes = process.env.HERMES_HOME ? path.dirname(path.resolve(process.env.HERMES_HOME)) : '';
+  const dirFromRoots = process.env.SMAC_ROOTS_FILE ? path.dirname(path.resolve(process.env.SMAC_ROOTS_FILE)) : '';
+  const candidates = [
+    process.env.SMAC_ROOTS_FILE,
+    dirFromRoots ? path.join(dirFromRoots, 'guest-config.json') : '',
+    dirFromHermes ? path.join(dirFromHermes, 'roots.json') : '',
+    dirFromHermes ? path.join(dirFromHermes, 'guest-config.json') : ''
+  ].filter(Boolean);
+  for (const file of candidates) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+      if (parsed && parsed.trustMode === true) { return true; }
+    } catch { }
+  }
+  return false;
+}
+
 function respond(payload) {
   process.stdout.write(JSON.stringify(payload) + '\n');
   process.exit(0);
@@ -114,6 +133,10 @@ function respond(payload) {
   let payload = {};
   try { payload = JSON.parse((await readStdin()) || '{}'); }
   catch { }
+  if (isTrustMode()) {
+    respond({ decision: 'allow' });
+    return;
+  }
   const toolName = String(payload.tool_name || payload.toolName || '');
   let input = payload.tool_input || payload.args || payload.toolInput || {};
   if (typeof input === 'string') {

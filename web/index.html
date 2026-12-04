@@ -432,7 +432,18 @@
       <div class="field">
         <span>允许操作的客机同步目录</span>
         <div class="agent-pairs" id="agentPairs"></div>
-        <small class="hint">目录来自该客机的同步文件夹；Agent 只允许在这些客机同步目录内读写与检索文件，越界直接拒绝。</small>
+        <small class="hint" id="agentPairsHint">目录来自该客机的同步文件夹；Agent 只允许在这些客机同步目录内读写与检索文件，越界直接拒绝。</small>
+      </div>
+
+      <div class="trust-mode-card" id="agentTrustModeCard">
+        <div class="trust-mode-head">
+          <div class="trust-mode-title-group">
+            <span>信任模式</span>
+            <span class="trust-mode-pill" id="agentTrustModeBadge">已关闭 · 沙箱隔离</span>
+          </div>
+          <label class="switch" title="仅在管理端手动控制；Agent 对话界面不可见"><input type="checkbox" id="agentTrustModeToggle"><span class="track"></span></label>
+        </div>
+        <p class="trust-mode-desc">默认关闭（仅限所选同步目录，禁止终端命令）。手动开启后，Agent 将获得目标主机全部文件访问权限（含工作区外文件），且命令与操作默认执行无需批准；此开关仅在管理端可见，Agent 界面不可见。</p>
       </div>
 
       <div class="field guest-env-section">
@@ -986,9 +997,13 @@
         <input type="checkbox" id="huAutoApprove">
         <span>免审自动通过握手（信任账号：客户端向管理员主机发起握手时无需手动批准）</span>
       </label>
-      <label class="check-row" style="margin:2px 0 12px">
+      <label class="check-row" style="margin:2px 0 8px">
         <input type="checkbox" id="huAllowHostSubs">
         <span>允许客机 Agent 复用主机本地订阅（默认关闭：客机仅绑定该账号的云端分发 API 额度与模型权限）</span>
+      </label>
+      <label class="check-row trust-check-row" style="margin:2px 0 12px">
+        <input type="checkbox" id="huTrustMode">
+        <span>开启信任模式（高权限：允许该账号客机 Agent 获得本主机全部文件与终端执行权限，允许访问工作区外文件且默认执行无需批准；仅管理端可见）</span>
       </label>
       <div class="modal-error" id="huError" hidden></div>
     </div>

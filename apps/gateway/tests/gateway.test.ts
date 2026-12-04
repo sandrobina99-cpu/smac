@@ -1025,8 +1025,11 @@ describe('Sandrobina API Gateway', () => {
       }),
     });
     assert.equal(mkFrank.status, 201);
-    const frankUser = ((await mkFrank.json()) as { user: { id: number; allowHostSubscriptions?: boolean } }).user;
+    const frankUser = ((await mkFrank.json()) as {
+      user: { id: number; allowHostSubscriptions?: boolean; trustMode?: boolean };
+    }).user;
     assert.equal(frankUser.allowHostSubscriptions, false);
+    assert.equal(frankUser.trustMode, false);
 
     // Frank logs in
     const frankLogin = await fetch(`${gwServer.url}/api/client/login`, {
@@ -1037,9 +1040,10 @@ describe('Sandrobina API Gateway', () => {
     assert.equal(frankLogin.status, 200);
     const frankSession = (await frankLogin.json()) as {
       token: string;
-      profile: { user: { allowHostSubscriptions?: boolean } };
+      profile: { user: { allowHostSubscriptions?: boolean; trustMode?: boolean } };
     };
     assert.equal(frankSession.profile.user.allowHostSubscriptions, false);
+    assert.equal(frankSession.profile.user.trustMode, undefined);
     const frankH = { Authorization: `Bearer ${frankSession.token}`, 'Content-Type': 'application/json' };
 
     // Handshake with clientPublicKey to node-mac-b (still registered from previous test)
@@ -1057,11 +1061,12 @@ describe('Sandrobina API Gateway', () => {
     });
     assert.equal(hsRes.status, 200);
     const hsDev = ((await hsRes.json()) as {
-      device: { clientPublicKey?: string; sandboxReady?: boolean; allowHostSubscriptions?: boolean };
+      device: { clientPublicKey?: string; sandboxReady?: boolean; allowHostSubscriptions?: boolean; trustMode?: boolean };
     }).device;
     assert.equal(hsDev.clientPublicKey, testPubKey);
     assert.equal(hsDev.sandboxReady, false);
     assert.equal(hsDev.allowHostSubscriptions, false);
+    assert.equal(hsDev.trustMode, undefined);
 
     // Wrong host cannot publish sandbox credentials
     const badSandbox = await fetch(`${gwServer.url}/api/admin/devices/dev-frank-1/sandbox`, {
@@ -1108,15 +1113,43 @@ describe('Sandrobina API Gateway', () => {
     assert.equal(dev?.sandboxToken, 'tok_secret_123');
     assert.equal(dev?.sandboxWorkspaceDir, '~/smac-guests/frank');
 
-    // Admin toggles allowHostSubscriptions -> true
+    // Admin toggles allowHostSubscriptions -> true and trustMode -> true
     const patchRes = await fetch(`${gwServer.url}/api/admin/users/${frankUser.id}`, {
       method: 'PATCH',
       headers: adminHeaders,
-      body: JSON.stringify({ allowHostSubscriptions: true }),
+      body: JSON.stringify({ allowHostSubscriptions: true, trustMode: true }),
     });
     assert.equal(patchRes.status, 200);
-    const patched = (await patchRes.json()) as { user: { allowHostSubscriptions?: boolean } };
+    const patched = (await patchRes.json()) as {
+      user: { allowHostSubscriptions?: boolean; trustMode?: boolean };
+    };
     assert.equal(patched.user.allowHostSubscriptions, true);
+    assert.equal(patched.user.trustMode, true);
+
+    // Admin device list reflects trustMode=true
+    const adminDevsRes = await fetch(`${gwServer.url}/api/admin/devices`, { headers: adminHeaders });
+    const adminDevs = ((await adminDevsRes.json()) as { devices: Array<{ id: string; trustMode?: boolean }> }).devices;
+    const frankAdminDev = adminDevs.find((d) => d.id === 'dev-frank-1');
+    assert.equal(frankAdminDev?.trustMode, true);
+
+    // Client profile NEVER exposes trustMode on user or boundDevices
+    const clientMeAfterTrust = (await (await fetch(`${gwServer.url}/api/client/me`, { headers: frankH })).json()) as {
+      user: { trustMode?: boolean };
+      boundDevices: Array<{ id: string; trustMode?: boolean }>;
+    };
+    assert.equal(clientMeAfterTrust.user.trustMode, undefined);
+    const frankClientDev = clientMeAfterTrust.boundDevices.find((d) => d.id === 'dev-frank-1');
+    assert.equal(frankClientDev?.trustMode, undefined);
+
+    // Admin toggles trustMode -> false
+    const patchOffRes = await fetch(`${gwServer.url}/api/admin/users/${frankUser.id}`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: JSON.stringify({ trustMode: false }),
+    });
+    assert.equal(patchOffRes.status, 200);
+    const patchedOff = (await patchOffRes.json()) as { user: { trustMode?: boolean } };
+    assert.equal(patchedOff.user.trustMode, false);
 
     // Disconnecting clears sandbox credentials cleanly
     const discRes = await fetch(`${gwServer.url}/api/client/devices/dev-frank-1/disconnect`, {

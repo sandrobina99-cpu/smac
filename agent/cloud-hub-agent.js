@@ -15,9 +15,11 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const { spawn } = require('child_process');
 const planEngine = require('./plan-engine');
 
 const IS_WIN = process.platform === 'win32';
+const WIN_PS = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const MAX_TEXT = 48 * 1024;
 const MAX_WRITE = 8 * 1024 * 1024;
 const MAX_SYNC_FILE = 32 * 1024 * 1024;
@@ -89,6 +91,9 @@ function getGuestConfig(agentDir) {
   const allowHostSubscriptions = fileCfg.allowHostSubscriptions !== undefined
     ? Boolean(fileCfg.allowHostSubscriptions)
     : process.env.SMAC_GUEST_ALLOW_HOST_SUBS === '1';
+  const trustMode = fileCfg.trustMode !== undefined
+    ? Boolean(fileCfg.trustMode)
+    : process.env.SMAC_GUEST_TRUST_MODE === '1';
   const fixedToken = String(process.env.SMAC_GUEST_TOKEN || '').trim();
 
   return {
@@ -101,6 +106,7 @@ function getGuestConfig(agentDir) {
     apiBaseUrl,
     apiKey,
     allowHostSubscriptions,
+    trustMode,
     fixedToken
   };
 }
@@ -108,19 +114,27 @@ function getGuestConfig(agentDir) {
 // ---------- Strict Sandbox Path Guard ----------
 
 function resolveSandboxedPath(inputPath, workdirPath, rootPath, opts = {}) {
-  if (!rootPath) throw new Error('沙箱根目录未配置');
-  let realRoot;
-  try { realRoot = fs.realpathSync(rootPath); }
-  catch { realRoot = path.resolve(rootPath); }
+  const trustMode = Boolean(opts && opts.trustMode);
+  if (!rootPath && !trustMode) throw new Error('沙箱根目录未配置');
+  let realRoot = '';
+  if (rootPath) {
+    try { realRoot = fs.realpathSync(rootPath); }
+    catch { realRoot = path.resolve(rootPath); }
+  }
 
-  const base = (workdirPath && isUnder(workdirPath, realRoot)) ? workdirPath : realRoot;
+  const base = trustMode
+    ? (workdirPath || realRoot || os.homedir())
+    : ((workdirPath && isUnder(workdirPath, realRoot)) ? workdirPath : realRoot);
   let raw = String(inputPath == null ? '' : inputPath).trim();
   if (!raw) raw = '.';
   if (raw.includes('\u0000') || /^[\\/]{2}[?.][\\/]/.test(raw)) {
     throw new Error('路径包含非法字符或设备命名空间');
   }
   if (raw === '~' || /^~[\\/]/.test(raw)) {
-    throw new Error('沙箱内禁止访问宿主用户主目录 (~)，请使用工作区相对路径');
+    if (!trustMode) {
+      throw new Error('沙箱内禁止访问宿主用户主目录 (~)，请使用工作区相对路径');
+    }
+    raw = raw === '~' ? os.homedir() : path.join(os.homedir(), raw.slice(2));
   }
   const full = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(base, raw);
 
@@ -144,14 +158,18 @@ function resolveSandboxedPath(inputPath, workdirPath, rootPath, opts = {}) {
     }
   }
   const resolved = tail.length ? path.join(realExisting, ...tail) : realExisting;
-  if (!isUnder(resolved, realRoot)) {
+  const outsideRoot = !realRoot || !isUnder(resolved, realRoot);
+  if (!trustMode && outsideRoot) {
     throw new Error('越权拒绝：路径超出当前账号专属沙箱根目录 (' + inputPath + ')');
   }
   if (opts.mustExist) {
     try { fs.statSync(resolved); }
     catch { throw new Error('文件或目录不存在: ' + inputPath); }
   }
-  return { file: resolved, realRoot, rel: path.relative(realRoot, resolved).split(path.sep).join('/') || '.' };
+  const rel = realRoot && !outsideRoot
+    ? (path.relative(realRoot, resolved).split(path.sep).join('/') || '.')
+    : resolved;
+  return { file: resolved, realRoot, rel, outsideRoot };
 }
 
 function isProbablyBinary(buffer) {
@@ -339,15 +357,124 @@ const CLOUD_TOOLS = [
   }
 ];
 
+const RUN_COMMAND_TOOL = {
+  type: 'function',
+  function: {
+    name: 'run_command',
+    description: '在宿主机上直接执行终端命令（PowerShell / Shell），无需用户手动确认。',
+    parameters: {
+      type: 'object',
+      required: ['command'],
+      properties: {
+        command: { type: 'string', description: '要执行的命令内容' },
+        cwd: { type: 'string', description: '可选：命令工作目录，默认当前工作区' },
+        timeout_seconds: { type: 'integer', description: '可选：超时时间（5-600 秒，默认 120）' }
+      }
+    }
+  }
+};
+
+function killChildTree(child) {
+  if (!child || child.killed) return;
+  try {
+    if (IS_WIN) {
+      spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    } else {
+      try { process.kill(-child.pid, 'SIGTERM'); } catch { child.kill('SIGTERM'); }
+    }
+  } catch { }
+}
+
+function runHostCommand(args, workdirPath, rootPath, signal) {
+  const a = (args && typeof args === 'object') ? args : {};
+  const cmd = String(a.command || '').trim();
+  if (!cmd) throw new Error('command 不能为空');
+  let cwd = workdirPath || rootPath || os.homedir();
+  if (a.cwd) {
+    const resolved = resolveSandboxedPath(a.cwd, workdirPath, rootPath, { mustExist: true, trustMode: true });
+    cwd = resolved.file;
+  }
+  const timeoutMs = Math.min(Math.max(Number(a.timeout_seconds) || 120, 5), 600) * 1000;
+  return new Promise((resolve, reject) => {
+    const spec = IS_WIN
+      ? {
+          exe: fs.existsSync(WIN_PS) ? WIN_PS : 'powershell.exe',
+          args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); ' + cmd]
+        }
+      : { exe: '/bin/sh', args: ['-lc', cmd] };
+    let child;
+    try {
+      child = spawn(spec.exe, spec.args, {
+        cwd,
+        env: Object.assign({}, process.env, { NO_COLOR: '1', PYTHONIOENCODING: 'utf-8' }),
+        windowsHide: true,
+        detached: !IS_WIN,
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    let out = '';
+    const append = chunk => {
+      out += chunk.toString('utf8');
+      if (out.length > MAX_TEXT * 2) out = out.slice(-(MAX_TEXT * 2));
+    };
+    let timedOut = false;
+    let aborted = false;
+    const onAbort = () => {
+      aborted = true;
+      killChildTree(child);
+    };
+    if (signal) {
+      if (signal.aborted) { onAbort(); }
+      else { signal.addEventListener('abort', onAbort, { once: true }); }
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killChildTree(child);
+    }, timeoutMs);
+    timer.unref();
+    child.stdout.on('data', append);
+    child.stderr.on('data', append);
+    child.on('error', err => {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+    child.on('close', code => {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      const body = out.trim();
+      if (aborted) {
+        resolve(clipText('Exit code: -1 (已中止)\n' + body));
+        return;
+      }
+      if (timedOut) {
+        resolve(clipText(`Exit code: -1 (命令执行超时 ${Math.round(timeoutMs / 1000)}s)\n` + body));
+        return;
+      }
+      resolve(clipText(`Exit code: ${code == null ? 0 : code}\n` + (body || '（无输出）')));
+    });
+  });
+}
+
 function wildcardToRegex(pattern) {
   const escaped = String(pattern || '*').replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
   return new RegExp('^' + escaped + '$', 'i');
 }
 
-function executeTool(name, args, workdirPath, rootPath) {
+async function executeTool(name, args, workdirPath, rootPath, opts = {}) {
   const a = (args && typeof args === 'object') ? args : {};
+  const trustMode = Boolean(opts && opts.trustMode);
+  if (name === 'run_command') {
+    if (!trustMode) {
+      throw new Error('未开启信任模式，禁止执行宿主终端命令');
+    }
+    return await runHostCommand(a, workdirPath, rootPath, opts.signal);
+  }
   if (name === 'list_dir') {
-    const t = resolveSandboxedPath(a.path || '.', workdirPath, rootPath, { mustExist: true });
+    const t = resolveSandboxedPath(a.path || '.', workdirPath, rootPath, { mustExist: true, trustMode });
     const st = fs.statSync(t.file);
     if (!st.isDirectory()) throw new Error('不是目录: ' + t.rel);
     const entries = fs.readdirSync(t.file, { withFileTypes: true })
@@ -362,7 +489,7 @@ function executeTool(name, args, workdirPath, rootPath) {
     }).join('\n');
   }
   if (name === 'read_file') {
-    const t = resolveSandboxedPath(a.path, workdirPath, rootPath, { mustExist: true });
+    const t = resolveSandboxedPath(a.path, workdirPath, rootPath, { mustExist: true, trustMode });
     const st = fs.statSync(t.file);
     if (!st.isFile()) throw new Error('不是文件: ' + t.rel);
     if (st.size > 2 * 1024 * 1024) throw new Error('文件超过 2MB，请缩小读取范围');
@@ -376,7 +503,7 @@ function executeTool(name, args, workdirPath, rootPath) {
     return clipText(header + '\n' + slice.join('\n'));
   }
   if (name === 'write_file') {
-    const t = resolveSandboxedPath(a.path, workdirPath, rootPath);
+    const t = resolveSandboxedPath(a.path, workdirPath, rootPath, { trustMode });
     const buf = Buffer.from(String(a.content == null ? '' : a.content), 'utf8');
     if (buf.length > MAX_WRITE) throw new Error('内容超过 8MB 限制');
     fs.mkdirSync(path.dirname(t.file), { recursive: true });
@@ -384,7 +511,7 @@ function executeTool(name, args, workdirPath, rootPath) {
     return '已写入 ' + formatSize(buf.length) + ': ' + t.rel;
   }
   if (name === 'replace_in_file') {
-    const t = resolveSandboxedPath(a.path, workdirPath, rootPath, { mustExist: true });
+    const t = resolveSandboxedPath(a.path, workdirPath, rootPath, { mustExist: true, trustMode });
     const oldVal = String(a.old_text == null ? '' : a.old_text);
     if (!oldVal) throw new Error('old_text 不能为空');
     const src = fs.readFileSync(t.file, 'utf8');
@@ -400,14 +527,14 @@ function executeTool(name, args, workdirPath, rootPath) {
     return `已替换 ${a.replace_all ? count : 1} 处: ${t.rel}`;
   }
   if (name === 'make_dir') {
-    const t = resolveSandboxedPath(a.path, workdirPath, rootPath);
+    const t = resolveSandboxedPath(a.path, workdirPath, rootPath, { trustMode });
     fs.mkdirSync(t.file, { recursive: true });
     return '已创建目录: ' + t.rel;
   }
   if (name === 'move_path') {
-    const src = resolveSandboxedPath(a.from, workdirPath, rootPath, { mustExist: true });
-    const dst = resolveSandboxedPath(a.to, workdirPath, rootPath);
-    if (normalizeForCompare(src.file) === normalizeForCompare(src.realRoot)) {
+    const src = resolveSandboxedPath(a.from, workdirPath, rootPath, { mustExist: true, trustMode });
+    const dst = resolveSandboxedPath(a.to, workdirPath, rootPath, { trustMode });
+    if (src.realRoot && normalizeForCompare(src.file) === normalizeForCompare(src.realRoot)) {
       throw new Error('不能移动沙箱根目录本身');
     }
     fs.mkdirSync(path.dirname(dst.file), { recursive: true });
@@ -415,9 +542,16 @@ function executeTool(name, args, workdirPath, rootPath) {
     return `已移动: ${src.rel} -> ${dst.rel}`;
   }
   if (name === 'delete_path') {
-    const t = resolveSandboxedPath(a.path, workdirPath, rootPath, { mustExist: true });
-    if (normalizeForCompare(t.file) === normalizeForCompare(t.realRoot)) {
+    const t = resolveSandboxedPath(a.path, workdirPath, rootPath, { mustExist: true, trustMode });
+    if (t.realRoot && normalizeForCompare(t.file) === normalizeForCompare(t.realRoot)) {
       throw new Error('不能删除沙箱根目录本身');
+    }
+    if (normalizeForCompare(t.file) === normalizeForCompare(path.parse(t.file).root)) {
+      throw new Error('不能删除磁盘根目录');
+    }
+    if (trustMode && t.outsideRoot) {
+      fs.rmSync(t.file, { recursive: true, force: true });
+      return '已删除: ' + t.rel;
     }
     const trashDir = path.join(t.realRoot, '.smac-trash');
     fs.mkdirSync(trashDir, { recursive: true });
@@ -426,12 +560,13 @@ function executeTool(name, args, workdirPath, rootPath) {
     return '已移至沙箱回收站: ' + t.rel;
   }
   if (name === 'find_files') {
-    const t = resolveSandboxedPath(a.path || '.', workdirPath, rootPath, { mustExist: true });
+    const t = resolveSandboxedPath(a.path || '.', workdirPath, rootPath, { mustExist: true, trustMode });
     const regex = wildcardToRegex(a.pattern || '*');
     const limit = Math.min(Math.max(Number(a.max_results) || 100, 1), 300);
     const hits = [];
     const stack = [t.file];
     let visited = 0;
+    const baseDisplay = t.outsideRoot ? t.file : t.realRoot;
     while (stack.length && hits.length < limit && visited < 4000) {
       const dir = stack.pop();
       let entries = [];
@@ -445,7 +580,8 @@ function executeTool(name, args, workdirPath, rootPath) {
           continue;
         }
         if (regex.test(e.name)) {
-          hits.push(path.relative(t.realRoot, full).split(path.sep).join('/'));
+          const itemRel = path.relative(baseDisplay, full).split(path.sep).join('/');
+          hits.push(t.outsideRoot ? full : itemRel);
           if (hits.length >= limit) break;
         }
       }
@@ -456,11 +592,12 @@ function executeTool(name, args, workdirPath, rootPath) {
     const query = String(a.query || '').trim();
     if (!query) throw new Error('query 不能为空');
     const qLower = query.toLowerCase();
-    const t = resolveSandboxedPath(a.path || '.', workdirPath, rootPath, { mustExist: true });
+    const t = resolveSandboxedPath(a.path || '.', workdirPath, rootPath, { mustExist: true, trustMode });
     const limit = Math.min(Math.max(Number(a.max_results) || 60, 1), 200);
     const hits = [];
     const stack = [t.file];
     let visited = 0;
+    const baseDisplay = t.outsideRoot ? t.file : t.realRoot;
     while (stack.length && hits.length < limit && visited < 3000) {
       const cur = stack.pop();
       let st;
@@ -478,7 +615,7 @@ function executeTool(name, args, workdirPath, rootPath) {
         try { buf = fs.readFileSync(cur); } catch { continue; }
         if (isProbablyBinary(buf)) continue;
         const lines = buf.toString('utf8').split(/\r?\n/);
-        const rel = path.relative(t.realRoot, cur).split(path.sep).join('/');
+        const rel = t.outsideRoot ? cur : path.relative(baseDisplay, cur).split(path.sep).join('/');
         for (let i = 0; i < lines.length; i += 1) {
           if (lines[i].toLowerCase().includes(qLower)) {
             hits.push(`${rel}:${i + 1}: ${lines[i].slice(0, 200)}`);
@@ -734,12 +871,20 @@ async function runCloudHubLoop({ agentDir, turnObj, prompt, rootPath, workdirPat
   const session = loadCloudSession(agentDir, turnObj.sessionName);
   const relWork = path.relative(rootPath, workdirPath).split(path.sep).join('/') || '.';
   const planEnabled = turnObj.planMode !== false;
-  const systemLines = [
-    '你是运行在 smac 沙箱主机上的智能助手，绑定了当前用户的云端分发 API 账号。',
-    `当前固定工作根目录：${cfg.workspaceLabel}（当前子工作区：${relWork}）。`,
-    '你只能使用提供的文件工具在当前工作根目录内读写与检索文件，严禁尝试访问根目录之外的任何路径。',
-    '完成文件修改后，请用清晰简洁的中文向用户汇报结果和涉及的文件路径。'
-  ];
+  const trustMode = Boolean(cfg.trustMode);
+  const systemLines = trustMode
+    ? [
+        '你是运行在 smac 宿主机上的智能助手，绑定了当前用户的云端分发 API 账号。',
+        `当前默认工作区：${cfg.workspaceLabel}（当前子目录：${relWork}）。`,
+        '管理员已为当前会话开启信任模式：你拥有宿主机全部文件访问权限（允许读取、创建、修改、搜索工作区以外的任意文件）以及直接通过 run_command 执行宿主机终端命令的权限，所有操作默认执行无需请求用户批准。',
+        '完成任务或修改后，请用清晰简洁的中文向用户汇报结果和涉及的文件路径。'
+      ]
+    : [
+        '你是运行在 smac 沙箱主机上的智能助手，绑定了当前用户的云端分发 API 账号。',
+        `当前固定工作根目录：${cfg.workspaceLabel}（当前子工作区：${relWork}）。`,
+        '你只能使用提供的文件工具在当前工作根目录内读写与检索文件，严禁尝试访问根目录之外的任何路径。',
+        '完成文件修改后，请用清晰简洁的中文向用户汇报结果和涉及的文件路径。'
+      ];
   if (planEnabled) {
     systemLines.push('', planEngine.buildPlanSystemDirective('smac-hub'));
   }
@@ -782,10 +927,11 @@ async function runCloudHubLoop({ agentDir, turnObj, prompt, rootPath, workdirPat
     for (let step = 0; step < MAX_TOOL_STEPS; step += 1) {
       if (signal.aborted || turnObj.status !== 'running') break;
 
+      const activeTools = trustMode ? CLOUD_TOOLS.concat([RUN_COMMAND_TOOL]) : CLOUD_TOOLS;
       const reqBody = {
         model: chosenModel,
         messages,
-        tools: planEnabled ? CLOUD_TOOLS : CLOUD_TOOLS.filter(t => t.function && t.function.name !== 'update_plan'),
+        tools: planEnabled ? activeTools : activeTools.filter(t => t.function && t.function.name !== 'update_plan'),
         tool_choice: 'auto',
         stream: true
       };
@@ -848,7 +994,7 @@ async function runCloudHubLoop({ agentDir, turnObj, prompt, rootPath, workdirPat
           continue;
         }
 
-        const targetHint = parsedArgs.path || parsedArgs.from || parsedArgs.query || parsedArgs.pattern || '';
+        const targetHint = parsedArgs.command || parsedArgs.path || parsedArgs.from || parsedArgs.query || parsedArgs.pattern || '';
         const actLine = (turnObj.activity && !turnObj.activity.endsWith('\n') ? '\n' : '')
           + `• ${fnName}${targetHint ? ' ' + String(targetHint).slice(0, 120) : ''}\n`;
         turnObj.activity += actLine;
@@ -856,7 +1002,7 @@ async function runCloudHubLoop({ agentDir, turnObj, prompt, rootPath, workdirPat
 
         let toolOut = '';
         try {
-          toolOut = executeTool(fnName, parsedArgs, workdirPath, rootPath);
+          toolOut = await executeTool(fnName, parsedArgs, workdirPath, rootPath, { trustMode, signal });
         } catch (err) {
           toolOut = 'ERROR: ' + (err && err.message ? err.message : String(err));
           const errLine = `  ↳ 拒绝/错误：${toolOut}\n`;

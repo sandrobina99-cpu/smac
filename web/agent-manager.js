@@ -16,6 +16,7 @@ const { spawn } = require('child_process');
 let ssh2 = null;
 try { ssh2 = require('ssh2'); } catch { }
 const sshDial = require('./ssh-dial');
+const remote = require('./remote');
 
 const USER_HOME = process.env.USERPROFILE || os.homedir();
 const DATA_DIR = path.join(USER_HOME, '.smac');
@@ -90,6 +91,8 @@ function readDevices() {
     hostAdminNodeId: String(item.hostAdminNodeId || ''),
     hostAdminName: String(item.hostAdminName || ''),
     handshakeStatus: String(item.handshakeStatus || 'connected'),
+    trustMode: Boolean(item.trustMode),
+    agentTrustMode: Boolean(item.agentTrustMode),
     guestEnv: item.guestEnv && typeof item.guestEnv === 'object' ? item.guestEnv : null
   }));
 }
@@ -437,13 +440,14 @@ async function readServerFile(osName, dir) {
   }
 }
 
-function writeRootsFile(device, roots, provider, model, backend) {
+function writeRootsFile(device, roots, provider, model, backend, trustMode) {
   const payload = {
     device: device.name,
     backend: normalizeBackend(backend),
     roots: roots.map(root => ({ label: root.label, path: root.path })),
     provider: provider || '',
     model: model || '',
+    trustMode: Boolean(trustMode),
     timeoutSeconds: 900,
     updatedAt: new Date().toISOString()
   };
@@ -747,14 +751,21 @@ async function start(options) {
   if (!device) { throw new Error('设备不存在或已被删除'); }
   if (!ssh2) { throw new Error('缺少 ssh2 组件，请在 web 目录执行 npm install'); }
 
+  const trustMode = options.trustMode !== undefined ? Boolean(options.trustMode) : Boolean(device.agentTrustMode);
+  if (options.trustMode !== undefined && trustMode !== Boolean(device.agentTrustMode)) {
+    try { remote.updateDevice(deviceId, { agentTrustMode: trustMode }); } catch { }
+  }
   const chosen = Array.isArray(options.pairs) ? options.pairs.map(String) : [];
   const available = pairsForDevice(deviceId);
   const pairs = available.filter(pair => chosen.includes(String(pair.name)));
-  if (!pairs.length) { throw new Error('请至少选择一个同步目录'); }
-  const roots = pairs.map(pair => ({
+  if (!pairs.length && !trustMode) { throw new Error('请至少选择一个同步目录'); }
+  let roots = pairs.map(pair => ({
     label: String(pair.name),
     path: String(pair.remote || '')
   })).filter(item => item.path);
+  if (!roots.length && trustMode) {
+    roots = [{ label: '主机主目录 (~)', path: '~' }];
+  }
   if (!roots.length) { throw new Error('所选同步目录没有配置远端路径'); }
   const backend = normalizeBackend(options.backend);
 
@@ -770,7 +781,7 @@ async function start(options) {
     const dir = await remoteDir(device, osName);
     step = '批量上传 Agent 组件';
     trace('step ' + step);
-    const { temp, payload } = writeRootsFile(device, roots, options.provider, options.model, backend);
+    const { temp, payload } = writeRootsFile(device, roots, options.provider, options.model, backend, trustMode);
     const credentialFile = path.join(os.tmpdir(), 'smac-agent-credentials-' + crypto.randomBytes(4).toString('hex') + '.json');
     try {
       fs.writeFileSync(credentialFile, JSON.stringify(credentialsFor(deviceId), null, 2), 'utf8');
@@ -895,6 +906,7 @@ async function start(options) {
       backend: payload.backend,
       provider: payload.provider,
       model: payload.model,
+      trustMode: Boolean(payload.trustMode),
       remotePort: serverInfo.port,
       localPort,
       token: serverInfo.token,
@@ -957,12 +969,57 @@ function publicState() {
     backend: current ? current.backend : '',
     provider: current ? current.provider : '',
     model: current ? current.model : '',
+    trustMode: current ? Boolean(current.trustMode) : false,
     remotePort: current ? current.remotePort : 0,
     localPort: current ? current.localPort : 0,
     url: current ? current.url : '',
     startedAt: current ? current.startedAt : '',
     selection: selection()
   };
+}
+
+async function setTrustMode(deviceId, trustMode) {
+  const id = String(deviceId || '').trim();
+  const device = findDevice(id);
+  if (!device) { throw new Error('设备不存在或已被删除'); }
+  const next = Boolean(trustMode);
+  remote.updateDevice(id, { agentTrustMode: next });
+
+  let liveUpdated = false;
+  if (active && active.deviceId === id) {
+    active.trustMode = next;
+    const osName = active.os === 'windows' ? 'windows' : 'posix';
+    const script = osName === 'windows'
+      ? [
+        "$ErrorActionPreference='Stop'",
+        "$f = Join-Path $env:USERPROFILE '" + REMOTE_DIR_NAME + "\\roots.json'",
+        "if (Test-Path -LiteralPath $f) {",
+        "  $j = Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json",
+        "  $j | Add-Member -MemberType NoteProperty -Name trustMode -Value $" + (next ? 'true' : 'false') + " -Force",
+        "  $j | Add-Member -MemberType NoteProperty -Name updatedAt -Value ([DateTime]::UtcNow.ToString('o')) -Force",
+        "  $tmp = $f + '.tmp-' + [Guid]::NewGuid().ToString('N').Substring(0,6)",
+        "  [IO.File]::WriteAllText($tmp, ($j | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding($false)))",
+        "  Move-Item -LiteralPath $tmp -Destination $f -Force",
+        "}",
+        "'SMAC_TRUST_UPDATED'"
+      ].join('\n')
+      : [
+        POSIX_PATH_EXPORT,
+        "dir=\"$HOME/" + REMOTE_DIR_NAME + "\"",
+        "node_bin=$(command -v node 2>/dev/null || true)",
+        "if [ -z \"$node_bin\" ] && [ -x \"$HOME/.hermes/node/bin/node\" ]; then node_bin=\"$HOME/.hermes/node/bin/node\"; fi",
+        "if [ -z \"$node_bin\" ] && [ -x /opt/homebrew/bin/node ]; then node_bin=/opt/homebrew/bin/node; fi",
+        "if [ -z \"$node_bin\" ] && [ -x /usr/local/bin/node ]; then node_bin=/usr/local/bin/node; fi",
+        "if [ -n \"$node_bin\" ] && [ -f \"$dir/roots.json\" ]; then",
+        "  \"$node_bin\" -e \"const fs=require('fs'),f=process.argv[1];const d=JSON.parse(fs.readFileSync(f,'utf8'));d.trustMode=(process.argv[2]==='1');d.updatedAt=new Date().toISOString();const t=f+'.tmp';fs.writeFileSync(t,JSON.stringify(d,null,2),'utf8');fs.renameSync(t,f);\" \"$dir/roots.json\" " + (next ? '1' : '0'),
+        "fi",
+        "echo SMAC_TRUST_UPDATED"
+      ].join('\n');
+    await bridge({ op: 'exec', deviceId: id, os: osName, script, timeoutMs: 30000 });
+    liveUpdated = true;
+  }
+
+  return { ok: true, deviceId: id, trustMode: next, liveUpdated, agent: publicState() };
 }
 
 function optionsForDevice(deviceId, localAdminNodeId) {
@@ -984,6 +1041,8 @@ function optionsForDevice(deviceId, localAdminNodeId) {
       hostAdminNodeId: device.hostAdminNodeId || '',
       hostAdminName: device.hostAdminName || '',
       pairCount: pairsForDevice(device.id).length,
+      trustMode: Boolean(device.trustMode),
+      agentTrustMode: Boolean(device.agentTrustMode),
       guestEnv: device.guestEnv || null
     }));
   const pairs = pairsForDevice(deviceId).map(pair => ({
@@ -1320,5 +1379,5 @@ async function modelsForDevice(deviceId, backend) {
 
 module.exports = {
   start, stop, publicState, optionsForDevice, modelsForDevice,
-  publicCredentials, saveCredentials, detectEnvForDevice
+  publicCredentials, saveCredentials, detectEnvForDevice, setTrustMode
 };

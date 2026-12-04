@@ -286,6 +286,9 @@
               (u.allowHostSubscriptions
                 ? '<span class="hub-host-sub-pill on" title="已允许该账号客机 Agent 复用主机本地 CLI 订阅">允许主机订阅</span>'
                 : '<span class="hub-host-sub-pill" title="客机 Agent 默认且仅绑定该账号的云端分发 API 额度与模型权限">仅云端 API</span>') +
+              (u.trustMode
+                ? '<span class="trust-mode-pill on" title="信任模式已开启：该账号客机 Agent 拥有主机全部访问权限且免批执行（Agent 界面不可见）">信任模式 · 全主机权限</span>'
+                : '') +
             '</div>' +
             (u.notes ? '<div class="hub-user-note">' + esc(u.notes) + '</div>' : '') +
           '</div>' +
@@ -408,6 +411,7 @@
     $('#huNotes').value = user ? (user.notes || '') : '';
     if ($('#huAutoApprove')) $('#huAutoApprove').checked = Boolean(user && user.autoApproveHandshake);
     if ($('#huAllowHostSubs')) $('#huAllowHostSubs').checked = Boolean(user && user.allowHostSubscriptions);
+    if ($('#huTrustMode')) $('#huTrustMode').checked = Boolean(user && user.trustMode);
     $('#huError').hidden = true;
     $('#hubUserModal').hidden = false;
     document.body.classList.add('modal-open');
@@ -423,6 +427,7 @@
     const notes = $('#huNotes').value.trim();
     const autoApproveHandshake = Boolean($('#huAutoApprove') && $('#huAutoApprove').checked);
     const allowHostSubscriptions = Boolean($('#huAllowHostSubs') && $('#huAllowHostSubs').checked);
+    const trustMode = Boolean($('#huTrustMode') && $('#huTrustMode').checked);
 
     try {
       if (HS.editingUserId) {
@@ -432,7 +437,8 @@
           weeklyTokenLimit,
           notes,
           autoApproveHandshake,
-          allowHostSubscriptions
+          allowHostSubscriptions,
+          trustMode
         });
         notify('账号已更新', 'ok');
       } else {
@@ -445,6 +451,7 @@
           enabled: true,
           autoApproveHandshake,
           allowHostSubscriptions,
+          trustMode,
           modelAccessMode: 'all_except_denied'
         });
         notify('账号已创建并生成专属 API Key：' + (res.user && res.user.apiKeyPrefix || ''), 'ok', 4500);
@@ -452,6 +459,7 @@
       if (typeof window.closeModal === 'function') window.closeModal('hubUserModal');
       else $('#hubUserModal').hidden = true;
       await refreshDashboard();
+      if (window.SmacRemote) window.SmacRemote.loadDevices();
     } catch (err) {
       errEl.textContent = err.message;
       errEl.hidden = false;

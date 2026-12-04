@@ -97,6 +97,7 @@ function buildAdminUserRow(
     deviceCount: boundDevices.length,
     autoApproveHandshake: Number(row.auto_approve_handshake) === 1,
     allowHostSubscriptions: Number(row.allow_host_subscriptions) === 1,
+    trustMode: Number(row.trust_mode) === 1,
   };
 }
 
@@ -469,6 +470,12 @@ export function createAdminRouter(
         createdId,
       );
     }
+    if (req.body?.trustMode !== undefined) {
+      db.prepare('UPDATE users SET trust_mode = ? WHERE id = ?').run(
+        req.body.trustMode ? 1 : 0,
+        createdId,
+      );
+    }
     if (
       req.body?.modelOverrides &&
       typeof req.body.modelOverrides === 'object'
@@ -583,6 +590,12 @@ export function createAdminRouter(
     if (req.body?.allowHostSubscriptions !== undefined) {
       db.prepare('UPDATE users SET allow_host_subscriptions = ? WHERE id = ?').run(
         req.body.allowHostSubscriptions ? 1 : 0,
+        id,
+      );
+    }
+    if (req.body?.trustMode !== undefined) {
+      db.prepare('UPDATE users SET trust_mode = ? WHERE id = ?').run(
+        req.body.trustMode ? 1 : 0,
         id,
       );
     }

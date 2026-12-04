@@ -45,8 +45,30 @@ function readStdin() {
   });
 }
 
+function isTrustMode() {
+  if (process.env.SMAC_TRUST_MODE === '1') { return true; }
+  const rootsFile = process.env.SMAC_ROOTS_FILE || path.join(AGENT_DIR, 'roots.json');
+  const dirFromRoots = path.dirname(path.resolve(rootsFile));
+  const candidates = [
+    rootsFile,
+    path.join(dirFromRoots, 'guest-config.json'),
+    path.join(AGENT_DIR, 'guest-config.json')
+  ];
+  for (const file of candidates) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+      if (parsed && parsed.trustMode === true) { return true; }
+    } catch { }
+  }
+  return false;
+}
+
 function decide(toolName, input) {
   const name = String(toolName || '');
+  if (isTrustMode()) {
+    log({ at: new Date().toISOString(), tool: name, allowed: true, trustMode: true });
+    return null;
+  }
   const allowed = name.startsWith(ALLOWED_PREFIX) || ALLOWED_TOOLS.has(name);
   const entry = {
     at: new Date().toISOString(),

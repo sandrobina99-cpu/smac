@@ -97,6 +97,8 @@ function cleanDevice(raw) {
     sandboxWorkspaceDir: String(raw.sandboxWorkspaceDir || '').trim(),
     sandboxReady: Boolean(raw.sandboxReady),
     allowHostSubscriptions: Boolean(raw.allowHostSubscriptions),
+    trustMode: Boolean(raw.trustMode),
+    agentTrustMode: Boolean(raw.agentTrustMode),
     guestEnv: raw.guestEnv && typeof raw.guestEnv === 'object' ? raw.guestEnv : null,
     createdAt: raw.createdAt || nowIso(),
     updatedAt: raw.updatedAt || nowIso(),
@@ -181,6 +183,8 @@ function publicDevice(device) {
     sandboxWorkspaceDir: device.sandboxWorkspaceDir || '',
     sandboxReady: Boolean(device.sandboxReady),
     allowHostSubscriptions: Boolean(device.allowHostSubscriptions),
+    trustMode: Boolean(device.trustMode),
+    agentTrustMode: Boolean(device.agentTrustMode),
     guestEnv: device.guestEnv || null,
     createdAt: device.createdAt,
     updatedAt: device.updatedAt,
@@ -213,6 +217,7 @@ function setDeviceAccountBinding(id, binding) {
   if (binding.sandboxWorkspaceDir !== undefined) target.sandboxWorkspaceDir = String(binding.sandboxWorkspaceDir || '').trim();
   if (binding.sandboxReady !== undefined) target.sandboxReady = Boolean(binding.sandboxReady);
   if (binding.allowHostSubscriptions !== undefined) target.allowHostSubscriptions = Boolean(binding.allowHostSubscriptions);
+  if (binding.trustMode !== undefined) target.trustMode = Boolean(binding.trustMode);
   if (binding.primaryIp) target.host = String(binding.primaryIp).trim();
   if (binding.fallbackIp !== undefined) {
     const fb = String(binding.fallbackIp || '').trim();
@@ -364,6 +369,8 @@ function mergeDeviceRecords(primary, secondary, preferredAdminKey) {
     sandboxWorkspaceDir: isAdmin ? '' : (primary.sandboxWorkspaceDir || secondary.sandboxWorkspaceDir || ''),
     sandboxReady: isAdmin ? false : Boolean(primary.sandboxReady || secondary.sandboxReady),
     allowHostSubscriptions: isAdmin ? false : Boolean(primary.allowHostSubscriptions || secondary.allowHostSubscriptions),
+    trustMode: isAdmin ? false : Boolean(primary.trustMode || secondary.trustMode),
+    agentTrustMode: Boolean(primary.agentTrustMode || secondary.agentTrustMode),
     guestEnv: primary.guestEnv || secondary.guestEnv || null,
     createdAt: primary.createdAt || secondary.createdAt || nowIso(),
     updatedAt: nowIso(),
@@ -708,6 +715,8 @@ function validateDeviceInput(body, existing) {
     sandboxWorkspaceDir: device.sandboxWorkspaceDir || '',
     sandboxReady: Boolean(device.sandboxReady),
     allowHostSubscriptions: Boolean(device.allowHostSubscriptions),
+    trustMode: Boolean(device.trustMode),
+    agentTrustMode: body.agentTrustMode !== undefined ? Boolean(body.agentTrustMode) : Boolean(device.agentTrustMode),
     guestEnv: device.guestEnv || null,
     createdAt: device.createdAt,
     updatedAt: nowIso(),

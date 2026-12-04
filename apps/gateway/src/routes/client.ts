@@ -109,7 +109,7 @@ export function buildClientProfile(
     createdAt: Number(r.created_at),
   }));
 
-  const boundDevices = listBoundDevicesForUser(db, user, masterKey);
+  const boundDevices = listBoundDevicesForUser(db, user, masterKey, false);
   const hostBinding = user.enabled === 1 ? readHostBindingConfig(db, masterKey) : null;
 
   return {
@@ -301,7 +301,7 @@ export function createClientRouter(
 
   // --- Guest Device Self-Binding under Logged-in Account (1 Account -> N Devices) ---
   router.get('/devices', (req: ClientRequest, res: Response) => {
-    res.json({ devices: listBoundDevicesForUser(db, req.clientUser!, masterKey) });
+    res.json({ devices: listBoundDevicesForUser(db, req.clientUser!, masterKey, false) });
   });
 
   router.post('/devices/register', (req: ClientRequest, res: Response) => {
@@ -335,7 +335,7 @@ export function createClientRouter(
         ok: true,
         device,
         hostBinding: readHostBindingConfig(db, masterKey),
-        devices: listBoundDevicesForUser(db, user, masterKey),
+        devices: listBoundDevicesForUser(db, user, masterKey, false),
       });
     } catch (err) {
       const code = (err as { statusCode?: number }).statusCode || 400;
@@ -350,7 +350,7 @@ export function createClientRouter(
       res.status(400).json({ error: '缺少设备 ID' });
       return;
     }
-    const updated = markDeviceDisconnected(db, deviceId, user.id);
+    const updated = markDeviceDisconnected(db, deviceId, user.id, false);
     if (!updated) {
       res.status(404).json({ error: '当前账号下未找到该客机设备' });
       return;
@@ -360,7 +360,7 @@ export function createClientRouter(
     res.json({
       ok: true,
       device: updated,
-      devices: listBoundDevicesForUser(db, user, masterKey),
+      devices: listBoundDevicesForUser(db, user, masterKey, false),
     });
   });
 
@@ -378,7 +378,7 @@ export function createClientRouter(
     }
     hubEvents.emitUserUpdated(user.id);
     hubEvents.emitDevicesUpdated();
-    res.json({ ok: true, devices: listBoundDevicesForUser(db, user, masterKey) });
+    res.json({ ok: true, devices: listBoundDevicesForUser(db, user, masterKey, false) });
   });
 
 
@@ -409,7 +409,7 @@ export function createClientRouter(
       );
       hubEvents.emitUserUpdated(user.id);
       hubEvents.emitDevicesUpdated();
-      res.json({ ok: true, device, devices: listBoundDevicesForUser(db, user, masterKey) });
+      res.json({ ok: true, device, devices: listBoundDevicesForUser(db, user, masterKey, false) });
     } catch (err) {
       const code = (err as { statusCode?: number }).statusCode || 400;
       res.status(code).json({ error: err instanceof Error ? err.message : '握手请求失败' });
@@ -430,7 +430,7 @@ export function createClientRouter(
     }
     hubEvents.emitUserUpdated(user.id);
     hubEvents.emitDevicesUpdated();
-    res.json({ ok: true, device: updated, devices: listBoundDevicesForUser(db, user, masterKey) });
+    res.json({ ok: true, device: updated, devices: listBoundDevicesForUser(db, user, masterKey, false) });
   });
 
   router.get('/stream', (req: ClientRequest, res: Response) => {
