@@ -26,6 +26,7 @@ import {
   listAllBoundDevices,
   markDeviceDisconnected,
   reviewHandshake,
+  setDeviceAutoApprove,
   upsertAdminNode,
   listBoundDevicesForUser,
   readHostBindingConfig,
@@ -607,6 +608,39 @@ export function createAdminRouter(
       .get(id) as unknown as DbUserRecord;
     res.json({ user: buildAdminUserRow(db, masterKey, updated) });
   });
+
+  const userAutoApproveHandler = (req: Request, res: Response) => {
+    const id = parsePositiveInt(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: '无效的用户 ID' });
+      return;
+    }
+    const current = db
+      .prepare('SELECT * FROM users WHERE id = ?')
+      .get(id) as unknown as DbUserRecord | undefined;
+    if (!current) {
+      res.status(404).json({ error: '用户不存在' });
+      return;
+    }
+    const rawVal =
+      req.body?.autoApprove !== undefined
+        ? req.body.autoApprove
+        : req.body?.autoApproveHandshake;
+    const enabled = Boolean(rawVal);
+    db.prepare('UPDATE users SET auto_approve_handshake = ?, updated_at = ? WHERE id = ?').run(
+      enabled ? 1 : 0,
+      Date.now(),
+      id,
+    );
+    hubEvents.emitUserUpdated(id);
+    hubEvents.emitDevicesUpdated();
+    const updated = db
+      .prepare('SELECT * FROM users WHERE id = ?')
+      .get(id) as unknown as DbUserRecord;
+    res.json({ ok: true, user: buildAdminUserRow(db, masterKey, updated) });
+  };
+  router.post('/users/:id/auto-approve', userAutoApproveHandler);
+  router.patch('/users/:id/auto-approve', userAutoApproveHandler);
 
   router.put('/users/:id/models', (req: Request, res: Response) => {
     const id = parsePositiveInt(req.params.id);
@@ -1276,6 +1310,7 @@ export function createAdminRouter(
         deviceId,
         action,
         typeof req.body?.adminNodeId === 'string' ? req.body.adminNodeId : undefined,
+        typeof req.body?.targetAdminNodeId === 'string' ? req.body.targetAdminNodeId : undefined,
       );
       if (!dev) {
         res.status(404).json({ error: '客机设备不存在' });
@@ -1291,6 +1326,40 @@ export function createAdminRouter(
   };
   router.post('/devices/:id/approve', reviewRoute('approve'));
   router.post('/devices/:id/reject', reviewRoute('reject'));
+
+  const deviceAutoApproveHandler = (req: Request, res: Response) => {
+    const deviceId = decodeURIComponent(String(req.params.id || '')).trim();
+    try {
+      const rawVal =
+        req.body?.autoApprove !== undefined
+          ? req.body.autoApprove
+          : req.body?.autoApproveHandshake;
+      const allowedAdminNodeIds = Array.isArray(req.body?.allowedAdminNodeIds)
+        ? req.body.allowedAdminNodeIds.map((x: unknown) => String(x || '').trim()).filter(Boolean)
+        : Array.isArray(req.body?.autoApproveHostIds)
+          ? req.body.autoApproveHostIds.map((x: unknown) => String(x || '').trim()).filter(Boolean)
+          : undefined;
+      const dev = setDeviceAutoApprove(db, deviceId, {
+        autoApprove: Boolean(rawVal),
+        allowedAdminNodeIds,
+        approveNow: req.body?.approveNow !== false,
+        targetAdminNodeId:
+          typeof req.body?.targetAdminNodeId === 'string' ? req.body.targetAdminNodeId : undefined,
+      });
+      if (!dev) {
+        res.status(404).json({ error: '客机设备不存在' });
+        return;
+      }
+      hubEvents.emitUserUpdated(dev.userId);
+      hubEvents.emitDevicesUpdated();
+      res.json({ ok: true, device: dev });
+    } catch (err) {
+      const code = (err as { statusCode?: number }).statusCode || 400;
+      res.status(code).json({ error: err instanceof Error ? err.message : '更新客机免授权设置失败' });
+    }
+  };
+  router.post('/devices/:id/auto-approve', deviceAutoApproveHandler);
+  router.patch('/devices/:id/auto-approve', deviceAutoApproveHandler);
 
   router.post('/devices/:id/sandbox', (req: Request, res: Response) => {
     const deviceId = decodeURIComponent(String(req.params.id || '')).trim();

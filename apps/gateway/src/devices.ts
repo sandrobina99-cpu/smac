@@ -22,6 +22,7 @@ interface JoinedGuestDeviceRow extends DbGuestDeviceRecord {
   account_enabled: number;
   account_allow_host_subscriptions?: number;
   account_trust_mode?: number;
+  account_auto_approve_handshake?: number;
 }
 
 export interface UpsertGuestDeviceInput {
@@ -49,6 +50,34 @@ function sanitizeSshPublicKey(raw: unknown): string {
     return '';
   }
   return line;
+}
+
+function parseHostIdList(raw: unknown): string[] {
+  if (!raw) return [];
+  let arr: unknown[] = [];
+  if (Array.isArray(raw)) {
+    arr = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) arr = parsed;
+    } catch {
+      arr = trimmed.split(',');
+    }
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of arr) {
+    const id = String(item || '').trim();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+      if (out.length >= 64) break;
+    }
+  }
+  return out;
 }
 
 function mapDeviceRow(
@@ -117,6 +146,9 @@ function mapDeviceRow(
     sandboxReady: Number(row.sandbox_ready) === 1,
     allowHostSubscriptions: Number(row.account_allow_host_subscriptions) === 1,
     ...(includeAdminOnly ? { trustMode: Number(row.account_trust_mode) === 1 } : {}),
+    autoApproveHandshake: Number(row.auto_approve_handshake) === 1,
+    autoApproveHostIds: parseHostIdList(row.auto_approve_host_ids),
+    accountAutoApproveHandshake: Number(row.account_auto_approve_handshake) === 1,
     env,
     lastSeenAt: Number(row.last_seen_at) || 0,
     createdAt: Number(row.created_at) || 0,
@@ -137,7 +169,8 @@ export function listAllBoundDevices(
       u.display_name AS account_display_name,
       u.enabled AS account_enabled,
       u.allow_host_subscriptions AS account_allow_host_subscriptions,
-      u.trust_mode AS account_trust_mode
+      u.trust_mode AS account_trust_mode,
+      u.auto_approve_handshake AS account_auto_approve_handshake
     FROM guest_devices g
     INNER JOIN users u ON u.id = g.user_id
   `;
@@ -174,7 +207,8 @@ export function getBoundDeviceById(
          u.display_name AS account_display_name,
          u.enabled AS account_enabled,
          u.allow_host_subscriptions AS account_allow_host_subscriptions,
-         u.trust_mode AS account_trust_mode
+         u.trust_mode AS account_trust_mode,
+         u.auto_approve_handshake AS account_auto_approve_handshake
        FROM guest_devices g
        INNER JOIN users u ON u.id = g.user_id
        WHERE g.id = ?`,
@@ -590,12 +624,25 @@ export function requestClientHandshake(
   if (!node) {
     throw httpError('目标管理员主机不存在或已被移除，请刷新主机列表后重试', 404);
   }
-  const auto = Number(user.auto_approve_handshake) === 1;
   const prevRow = input.id
     ? (db
-        .prepare('SELECT host_admin_node_id, sandbox_ready FROM guest_devices WHERE id = ?')
-        .get(String(input.id).trim()) as { host_admin_node_id?: string; sandbox_ready?: number } | undefined)
+        .prepare(
+          'SELECT host_admin_node_id, sandbox_ready, auto_approve_handshake, auto_approve_host_ids FROM guest_devices WHERE id = ?',
+        )
+        .get(String(input.id).trim()) as
+        | {
+            host_admin_node_id?: string;
+            sandbox_ready?: number;
+            auto_approve_handshake?: number;
+            auto_approve_host_ids?: string;
+          }
+        | undefined)
     : undefined;
+  const userAuto = Number(user.auto_approve_handshake) === 1;
+  const deviceAutoFlag = Boolean(prevRow && Number(prevRow.auto_approve_handshake) === 1);
+  const deviceAllowedHosts = prevRow ? parseHostIdList(prevRow.auto_approve_host_ids) : [];
+  const deviceAuto = deviceAutoFlag && (deviceAllowedHosts.length === 0 || deviceAllowedHosts.includes(node.id));
+  const auto = userAuto || deviceAuto;
   const keepSandbox = Boolean(
     auto && prevRow && prevRow.host_admin_node_id === node.id && Number(prevRow.sandbox_ready) === 1,
   );
@@ -629,23 +676,37 @@ export function reviewHandshake(
   db: DatabaseSync,
   deviceId: string,
   action: 'approve' | 'reject',
-  actorAdminNodeId?: string,
+  _actorAdminNodeId?: string,
+  targetAdminNodeId?: string,
 ): GuestDeviceBinding | null {
   const existing = db
     .prepare('SELECT * FROM guest_devices WHERE id = ?')
     .get(deviceId) as unknown as DbGuestDeviceRecord | undefined;
   if (!existing) return null;
-  const hostId = String(existing.host_admin_node_id || '');
-  if (actorAdminNodeId && hostId && hostId !== actorAdminNodeId) {
-    throw httpError('仅限目标直连管理员主机审批该握手请求', 403);
-  }
   const approve = action === 'approve';
+  const now = Date.now();
   if (approve) {
-    db.prepare(
-      `UPDATE guest_devices
-       SET handshake_status = 'connected', connected = 1, ssh_authorized = 1, updated_at = ?
-       WHERE id = ?`,
-    ).run(Date.now(), deviceId);
+    const requestedTargetId = String(targetAdminNodeId || '').trim();
+    if (requestedTargetId && requestedTargetId !== String(existing.host_admin_node_id || '')) {
+      const targetNode = getAdminNodeById(db, requestedTargetId);
+      if (!targetNode) {
+        throw httpError('目标管理员主机不存在或已被移除', 404);
+      }
+      db.prepare(
+        `UPDATE guest_devices
+         SET host_admin_node_id = ?, host_admin_name = ?,
+             handshake_status = 'connected', connected = 1, ssh_authorized = 1,
+             sandbox_port = 0, sandbox_token_enc = '', sandbox_workspace_dir = '', sandbox_ready = 0,
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(targetNode.id, targetNode.nodeName, now, deviceId);
+    } else {
+      db.prepare(
+        `UPDATE guest_devices
+         SET handshake_status = 'connected', connected = 1, ssh_authorized = 1, updated_at = ?
+         WHERE id = ?`,
+      ).run(now, deviceId);
+    }
   } else {
     db.prepare(
       `UPDATE guest_devices
@@ -653,7 +714,69 @@ export function reviewHandshake(
            sandbox_port = 0, sandbox_token_enc = '', sandbox_workspace_dir = '', sandbox_ready = 0,
            updated_at = ?
        WHERE id = ?`,
-    ).run(Date.now(), deviceId);
+    ).run(now, deviceId);
+  }
+  return getBoundDeviceById(db, deviceId);
+}
+
+export function setDeviceAutoApprove(
+  db: DatabaseSync,
+  deviceId: string,
+  input: {
+    autoApprove: boolean;
+    allowedAdminNodeIds?: string[];
+    approveNow?: boolean;
+    targetAdminNodeId?: string;
+  },
+): GuestDeviceBinding | null {
+  const existing = db
+    .prepare('SELECT * FROM guest_devices WHERE id = ?')
+    .get(deviceId) as unknown as DbGuestDeviceRecord | undefined;
+  if (!existing) return null;
+  const enabled = Boolean(input.autoApprove);
+  const allowedIds = enabled ? parseHostIdList(input.allowedAdminNodeIds) : [];
+  const allowedJson = allowedIds.length ? JSON.stringify(allowedIds) : '';
+  const now = Date.now();
+  db.prepare(
+    `UPDATE guest_devices
+     SET auto_approve_handshake = ?, auto_approve_host_ids = ?, updated_at = ?
+     WHERE id = ?`,
+  ).run(enabled ? 1 : 0, allowedJson, now, deviceId);
+
+  if (enabled && input.approveNow !== false) {
+    const requestedTargetId = String(input.targetAdminNodeId || '').trim();
+    if (requestedTargetId) {
+      const targetNode = getAdminNodeById(db, requestedTargetId);
+      if (!targetNode) {
+        throw httpError('目标管理员主机不存在或已被移除', 404);
+      }
+      const hostChanged = targetNode.id !== String(existing.host_admin_node_id || '');
+      if (hostChanged) {
+        db.prepare(
+          `UPDATE guest_devices
+           SET host_admin_node_id = ?, host_admin_name = ?,
+               handshake_status = 'connected', connected = 1, ssh_authorized = 1,
+               sandbox_port = 0, sandbox_token_enc = '', sandbox_workspace_dir = '', sandbox_ready = 0,
+               updated_at = ?
+           WHERE id = ?`,
+        ).run(targetNode.id, targetNode.nodeName, now, deviceId);
+      } else {
+        db.prepare(
+          `UPDATE guest_devices
+           SET handshake_status = 'connected', connected = 1, ssh_authorized = 1, updated_at = ?
+           WHERE id = ?`,
+        ).run(now, deviceId);
+      }
+    } else if (
+      String(existing.handshake_status || '') === 'pending' &&
+      (allowedIds.length === 0 || allowedIds.includes(String(existing.host_admin_node_id || '')))
+    ) {
+      db.prepare(
+        `UPDATE guest_devices
+         SET handshake_status = 'connected', connected = 1, ssh_authorized = 1, updated_at = ?
+         WHERE id = ?`,
+      ).run(now, deviceId);
+    }
   }
   return getBoundDeviceById(db, deviceId);
 }

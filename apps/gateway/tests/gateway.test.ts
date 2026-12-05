@@ -898,22 +898,84 @@ describe('Sandrobina API Gateway', () => {
     });
     assert.equal(badTarget.status, 404);
 
-    // Wrong admin node cannot approve; the direct host can
-    const wrongApprove = await fetch(`${gwServer.url}/api/admin/devices/dev-dave-1/approve`, {
+    // Any admin node can approve a pending handshake targeting another admin host
+    const crossApprove = await fetch(`${gwServer.url}/api/admin/devices/dev-dave-1/approve`, {
       method: 'POST',
       headers: adminHeaders,
       body: JSON.stringify({ adminNodeId: 'node-mac-b' }),
     });
-    assert.equal(wrongApprove.status, 403);
-    const okApprove = await fetch(`${gwServer.url}/api/admin/devices/dev-dave-1/approve`, {
-      method: 'POST',
-      headers: adminHeaders,
-      body: JSON.stringify({ adminNodeId: 'node-win-a' }),
-    });
-    assert.equal(okApprove.status, 200);
-    const approved = ((await okApprove.json()) as { device: { handshakeStatus: string; connected: boolean } }).device;
+    assert.equal(crossApprove.status, 200);
+    const approved = ((await crossApprove.json()) as {
+      device: { handshakeStatus: string; connected: boolean; hostAdminNodeId: string };
+    }).device;
     assert.equal(approved.handshakeStatus, 'connected');
     assert.equal(approved.connected, true);
+    assert.equal(approved.hostAdminNodeId, 'node-win-a');
+
+    // Per-device auto-approve API: scoped host whitelist then wildcard any-host
+    const devAutoScoped = await fetch(`${gwServer.url}/api/admin/devices/dev-dave-1/auto-approve`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ autoApprove: true, allowedAdminNodeIds: ['node-mac-b'] }),
+    });
+    assert.equal(devAutoScoped.status, 200);
+    const scopedBody = (await devAutoScoped.json()) as {
+      device: { autoApproveHandshake: boolean; autoApproveHostIds: string[] };
+    };
+    assert.equal(scopedBody.device.autoApproveHandshake, true);
+    assert.deepEqual(scopedBody.device.autoApproveHostIds, ['node-mac-b']);
+
+    // Handshake to whitelisted node-mac-b auto-approves immediately
+    const hsAllowed = await fetch(`${gwServer.url}/api/client/devices/handshake`, {
+      method: 'POST',
+      headers: daveH,
+      body: JSON.stringify({ targetAdminNodeId: 'node-mac-b', id: 'dev-dave-1', deviceName: 'Dave-PC' }),
+    });
+    assert.equal(hsAllowed.status, 200);
+    assert.equal(((await hsAllowed.json()) as { device: { handshakeStatus: string } }).device.handshakeStatus, 'connected');
+
+    // Handshake to non-whitelisted node-win-a stays pending
+    const hsUnlisted = await fetch(`${gwServer.url}/api/client/devices/handshake`, {
+      method: 'POST',
+      headers: daveH,
+      body: JSON.stringify({ targetAdminNodeId: 'node-win-a', id: 'dev-dave-1', deviceName: 'Dave-PC' }),
+    });
+    assert.equal(hsUnlisted.status, 200);
+    assert.equal(((await hsUnlisted.json()) as { device: { handshakeStatus: string } }).device.handshakeStatus, 'pending');
+
+    // Granting wildcard device auto-approve immediately approves the pending handshake too
+    const devAutoAny = await fetch(`${gwServer.url}/api/admin/devices/dev-dave-1/auto-approve`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ autoApprove: true, allowedAdminNodeIds: [] }),
+    });
+    assert.equal(devAutoAny.status, 200);
+    const anyBody = (await devAutoAny.json()) as {
+      device: { handshakeStatus: string; autoApproveHandshake: boolean; autoApproveHostIds: string[] };
+    };
+    assert.equal(anyBody.device.autoApproveHandshake, true);
+    assert.deepEqual(anyBody.device.autoApproveHostIds, []);
+    assert.equal(anyBody.device.handshakeStatus, 'connected');
+
+    // Quick account-level auto-approve endpoint works
+    const usersList = (await (await fetch(`${gwServer.url}/api/admin/users`, { headers: adminHeaders })).json()) as {
+      users: Array<{ id: number; username: string }>;
+    };
+    const daveUser = usersList.users.find((u) => u.username === 'dave');
+    assert.ok(daveUser);
+    const userAutoRes = await fetch(`${gwServer.url}/api/admin/users/${daveUser.id}/auto-approve`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ autoApprove: true }),
+    });
+    assert.equal(userAutoRes.status, 200);
+    assert.equal(((await userAutoRes.json()) as { user: { autoApproveHandshake: boolean } }).user.autoApproveHandshake, true);
+    // Reset dave account autoApprove back to false so subsequent tests stay deterministic
+    await fetch(`${gwServer.url}/api/admin/users/${daveUser.id}/auto-approve`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ autoApprove: false }),
+    });
 
     // Trusted account auto-approves instantly
     const erinHs = await fetch(`${gwServer.url}/api/client/devices/handshake`, {

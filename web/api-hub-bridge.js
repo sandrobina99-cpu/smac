@@ -204,7 +204,10 @@ function syncGuestDevicesFromList(gwDevices) {
       sandboxWorkspaceDir: gd.sandboxWorkspaceDir || '',
       sandboxReady: Boolean(gd.sandboxReady),
       allowHostSubscriptions: Boolean(gd.allowHostSubscriptions),
-      trustMode: Boolean(gd.trustMode)
+      trustMode: Boolean(gd.trustMode),
+      autoApproveHandshake: Boolean(gd.autoApproveHandshake),
+      autoApproveHostIds: Array.isArray(gd.autoApproveHostIds) ? gd.autoApproveHostIds : [],
+      accountAutoApproveHandshake: Boolean(gd.accountAutoApproveHandshake)
     };
     const match = local.find(ld =>
       !ld.isAdminNode && (
@@ -515,17 +518,31 @@ async function postDeviceAction(localDeviceId, action, body) {
   return result;
 }
 
-function approveHandshake(localDeviceId) {
-  return postDeviceAction(localDeviceId, 'approve', { adminNodeId: adminMesh.getLocalAdminNodeId() });
+function approveHandshake(localDeviceId, targetAdminNodeId) {
+  const body = { adminNodeId: adminMesh.getLocalAdminNodeId() };
+  if (targetAdminNodeId) body.targetAdminNodeId = String(targetAdminNodeId).trim();
+  return postDeviceAction(localDeviceId, 'approve', body);
 }
 
 function rejectHandshake(localDeviceId) {
   return postDeviceAction(localDeviceId, 'reject', { adminNodeId: adminMesh.getLocalAdminNodeId() });
 }
 
-function switchClientHost(localDeviceId) {
+function switchClientHost(localDeviceId, targetAdminNodeId) {
   const localId = adminMesh.getLocalAdminNodeId();
-  return postDeviceAction(localDeviceId, 'switch-host', { targetAdminNodeId: localId, issuedByAdminNodeId: localId });
+  const targetId = String(targetAdminNodeId || '').trim() || localId;
+  return postDeviceAction(localDeviceId, 'switch-host', { targetAdminNodeId: targetId, issuedByAdminNodeId: localId });
+}
+
+function setDeviceAutoApprove(localDeviceId, opts) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const body = {
+    autoApprove: Boolean(o.autoApprove),
+    approveNow: o.approveNow !== false
+  };
+  if (Array.isArray(o.allowedAdminNodeIds)) body.allowedAdminNodeIds = o.allowedAdminNodeIds;
+  if (o.targetAdminNodeId) body.targetAdminNodeId = String(o.targetAdminNodeId).trim();
+  return postDeviceAction(localDeviceId, 'auto-approve', body);
 }
 
 function forceDisconnectClient(localDeviceId) {
@@ -629,6 +646,7 @@ module.exports = {
   approveHandshake,
   rejectHandshake,
   switchClientHost,
+  setDeviceAutoApprove,
   forceDisconnectClient,
   bindLocalDeviceToAccount
 };

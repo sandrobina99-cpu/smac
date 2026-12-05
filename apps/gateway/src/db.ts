@@ -81,6 +81,8 @@ export interface DbGuestDeviceRecord {
   sandbox_token_enc?: string;
   sandbox_workspace_dir?: string;
   sandbox_ready?: number;
+  auto_approve_handshake?: number;
+  auto_approve_host_ids?: string;
   last_seen_at: number;
   created_at: number;
   updated_at: number;
@@ -255,6 +257,8 @@ export function openDatabase(dbPath: string, seed: SeedOptions): DatabaseSync {
   ensureColumn(db, 'guest_devices', 'sandbox_token_enc', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'guest_devices', 'sandbox_workspace_dir', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'guest_devices', 'sandbox_ready', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'guest_devices', 'auto_approve_handshake', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'guest_devices', 'auto_approve_host_ids', "TEXT NOT NULL DEFAULT ''");
 
   const now = Date.now();
   const adminCountRow = db

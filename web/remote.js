@@ -98,6 +98,9 @@ function cleanDevice(raw) {
     sandboxReady: Boolean(raw.sandboxReady),
     allowHostSubscriptions: Boolean(raw.allowHostSubscriptions),
     trustMode: Boolean(raw.trustMode),
+    autoApproveHandshake: Boolean(raw.autoApproveHandshake),
+    autoApproveHostIds: Array.isArray(raw.autoApproveHostIds) ? raw.autoApproveHostIds.map(x => String(x || '').trim()).filter(Boolean) : [],
+    accountAutoApproveHandshake: Boolean(raw.accountAutoApproveHandshake),
     agentTrustMode: Boolean(raw.agentTrustMode),
     guestEnv: raw.guestEnv && typeof raw.guestEnv === 'object' ? raw.guestEnv : null,
     createdAt: raw.createdAt || nowIso(),
@@ -184,6 +187,9 @@ function publicDevice(device) {
     sandboxReady: Boolean(device.sandboxReady),
     allowHostSubscriptions: Boolean(device.allowHostSubscriptions),
     trustMode: Boolean(device.trustMode),
+    autoApproveHandshake: Boolean(device.autoApproveHandshake),
+    autoApproveHostIds: Array.isArray(device.autoApproveHostIds) ? device.autoApproveHostIds : [],
+    accountAutoApproveHandshake: Boolean(device.accountAutoApproveHandshake),
     agentTrustMode: Boolean(device.agentTrustMode),
     guestEnv: device.guestEnv || null,
     createdAt: device.createdAt,
@@ -218,6 +224,9 @@ function setDeviceAccountBinding(id, binding) {
   if (binding.sandboxReady !== undefined) target.sandboxReady = Boolean(binding.sandboxReady);
   if (binding.allowHostSubscriptions !== undefined) target.allowHostSubscriptions = Boolean(binding.allowHostSubscriptions);
   if (binding.trustMode !== undefined) target.trustMode = Boolean(binding.trustMode);
+  if (binding.autoApproveHandshake !== undefined) target.autoApproveHandshake = Boolean(binding.autoApproveHandshake);
+  if (Array.isArray(binding.autoApproveHostIds)) target.autoApproveHostIds = binding.autoApproveHostIds.map(x => String(x || '').trim()).filter(Boolean);
+  if (binding.accountAutoApproveHandshake !== undefined) target.accountAutoApproveHandshake = Boolean(binding.accountAutoApproveHandshake);
   if (binding.primaryIp) target.host = String(binding.primaryIp).trim();
   if (binding.fallbackIp !== undefined) {
     const fb = String(binding.fallbackIp || '').trim();
@@ -370,6 +379,9 @@ function mergeDeviceRecords(primary, secondary, preferredAdminKey) {
     sandboxReady: isAdmin ? false : Boolean(primary.sandboxReady || secondary.sandboxReady),
     allowHostSubscriptions: isAdmin ? false : Boolean(primary.allowHostSubscriptions || secondary.allowHostSubscriptions),
     trustMode: isAdmin ? false : Boolean(primary.trustMode || secondary.trustMode),
+    autoApproveHandshake: isAdmin ? false : Boolean(primary.autoApproveHandshake || secondary.autoApproveHandshake),
+    autoApproveHostIds: isAdmin ? [] : (Array.isArray(primary.autoApproveHostIds) && primary.autoApproveHostIds.length ? primary.autoApproveHostIds : (Array.isArray(secondary.autoApproveHostIds) ? secondary.autoApproveHostIds : [])),
+    accountAutoApproveHandshake: isAdmin ? false : Boolean(primary.accountAutoApproveHandshake || secondary.accountAutoApproveHandshake),
     agentTrustMode: Boolean(primary.agentTrustMode || secondary.agentTrustMode),
     guestEnv: primary.guestEnv || secondary.guestEnv || null,
     createdAt: primary.createdAt || secondary.createdAt || nowIso(),
@@ -716,6 +728,9 @@ function validateDeviceInput(body, existing) {
     sandboxReady: Boolean(device.sandboxReady),
     allowHostSubscriptions: Boolean(device.allowHostSubscriptions),
     trustMode: Boolean(device.trustMode),
+    autoApproveHandshake: Boolean(device.autoApproveHandshake),
+    autoApproveHostIds: Array.isArray(device.autoApproveHostIds) ? device.autoApproveHostIds : [],
+    accountAutoApproveHandshake: Boolean(device.accountAutoApproveHandshake),
     agentTrustMode: body.agentTrustMode !== undefined ? Boolean(body.agentTrustMode) : Boolean(device.agentTrustMode),
     guestEnv: device.guestEnv || null,
     createdAt: device.createdAt,

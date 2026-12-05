@@ -273,23 +273,56 @@
           : '强制断联') + '（客户端在线后自动执行）</div>'
       : '';
 
-    const pendingBannerHtml = isPendingHere
+    const isPendingAny = !isAdmin && hs === 'pending';
+    const targetHostLabel = device.hostAdminName || device.hostAdminNodeId || '目标主机';
+    const pendingBannerHtml = isPendingAny
       ? '<div class="handshake-banner">' +
-          '<div class="handshake-banner-text"><b>握手申请待确认</b>：该客户端请求直连本机，批准后本机即可执行 SSH、文件同步、传桌面与 Agent 操作。</div>' +
+          '<div class="handshake-banner-text">' + (isPendingHere
+            ? '<b>握手申请待确认</b>：该客户端请求直连本机，批准后本机即可执行 SSH、文件同步、传桌面与 Agent 操作。'
+            : ('<b>跨主机握手待确认</b>：该客户端请求直连管理员主机「<b>' + esc(targetHostLabel) + '</b>」，可在任意管理员主机上直接代为批准或拒绝。')) +
+          '</div>' +
           '<div class="handshake-banner-actions">' +
-            '<button class="btn primary tiny" type="button" data-action="approve-handshake"><svg><use href="#i-check"/></svg>批准接入</button>' +
+            '<button class="btn primary tiny" type="button" data-action="approve-handshake"><svg><use href="#i-check"/></svg>' + (isPendingHere ? '批准接入' : ('代为批准接入「' + esc(targetHostLabel) + '」')) + '</button>' +
+            (isPendingElsewhere && RS.localAdminNodeId
+              ? '<button class="btn ghost tiny" type="button" data-action="approve-handshake-local">改批到本机</button>'
+              : '') +
             '<button class="btn ghost tiny danger" type="button" data-action="reject-handshake"><svg><use href="#i-x"/></svg>拒绝</button>' +
           '</div>' +
         '</div>'
       : '';
 
-    const lockBarHtml = !isAdmin && !operable && !isPendingHere
+    const adminNodeOptions = (Array.isArray(RS.adminNodes) ? RS.adminNodes : []).map(n => {
+      const nid = String(n.id || '');
+      const label = (n.nodeName || n.hostname || nid) + (nid === RS.localAdminNodeId ? ' (本机)' : '');
+      const selected = nid && nid !== device.hostAdminNodeId && nid === RS.localAdminNodeId ? ' selected' : '';
+      return '<option value="' + esc(nid) + '"' + selected + '>' + esc(label) + '</option>';
+    }).join('');
+
+    const crossHostBarHtml = (!isAdmin && device.gatewayDeviceId && RS.adminNodes && RS.adminNodes.length > 0)
+      ? '<div class="cross-host-bar">' +
+          '<span class="cross-host-label">跨主机访问授权：</span>' +
+          '<select class="select tiny cross-host-select" aria-label="选择目标管理员主机">' + adminNodeOptions + '</select>' +
+          '<button class="btn ghost tiny" type="button" data-action="switch-host-selected">授权接入该主机</button>' +
+        '</div>'
+      : '';
+
+    const deviceAutoApproveHtml = (!isAdmin && device.gatewayDeviceId)
+      ? '<div class="guest-auto-approve-row' + ((device.autoApproveHandshake || device.accountAutoApproveHandshake) ? ' on' : '') + '">' +
+          '<span><b>免授权连接</b> · ' + (device.autoApproveHandshake
+            ? '已开启（单机免审：向' + (Array.isArray(device.autoApproveHostIds) && device.autoApproveHostIds.length ? ('指定 ' + device.autoApproveHostIds.length + ' 台主机') : '任意管理员主机') + '握手自动放行）'
+            : (device.accountAutoApproveHandshake
+              ? '账号级已开启（所属账号全部客机免审直连）'
+              : '已关闭（该客机握手需手动审批）')) +
+          '</span>' +
+          '<label class="switch" title="开启后该客机向任意管理员主机发起握手时免审批直接接入"><input type="checkbox" data-action="toggle-device-auto-approve"' + (device.autoApproveHandshake ? ' checked' : '') + '><span class="track"></span></label>' +
+        '</div>'
+      : '';
+
+    const lockBarHtml = !isAdmin && !operable && !isPendingAny
       ? '<div class="remote-lock-bar">' +
-          '<div class="remote-lock-text">' + (isPendingElsewhere
-            ? ('该客户端正在等待管理员设备「<b>' + esc(device.hostAdminName || device.hostAdminNodeId) + '</b>」批准握手。')
-            : (hs === 'rejected'
-              ? '该客户端握手已被拒绝；如需接入本机，可发起改连请求。'
-              : ('仅限直连主机「<b>' + esc(device.hostAdminName || device.hostAdminNodeId) + '</b>」执行 SSH、同步、传桌面与 Agent 操作。'))) +
+          '<div class="remote-lock-text">' + (hs === 'rejected'
+            ? '该客户端握手已被拒绝；可选择下方任意管理员主机重新授权接入。'
+            : ('当前由直连主机「<b>' + esc(targetHostLabel) + '</b>」执行 SSH、同步、传桌面与 Agent 操作；你可以在本机授权其切换至任意其他管理员主机。')) +
           '</div>' +
           (device.gatewayDeviceId
             ? '<div class="remote-lock-actions">' +
@@ -371,7 +404,7 @@
     const cardClasses = [
       'device-card',
       isAdmin ? 'is-admin-node' : '',
-      isPendingHere ? 'is-pending-handshake' : '',
+      isPendingAny ? 'is-pending-handshake' : '',
       (!isAdmin && !operable) ? 'is-remote-locked' : ''
     ].filter(Boolean).join(' ');
 
@@ -398,6 +431,8 @@
         pendingBannerHtml +
         lockBarHtml +
         pendingCmdHtml +
+        crossHostBarHtml +
+        deviceAutoApproveHtml +
         hostTrustHtml +
         sandboxHtml +
         envHtml +
@@ -596,7 +631,7 @@
 
   function updateSessionCount() {
     const count = RS.sessions.size;
-    const pendingCount = RS.devices.filter(d => d && !d.isAdminNode && d.handshakeStatus === 'pending' && isDirectLocal(d)).length;
+    const pendingCount = RS.devices.filter(d => d && !d.isAdminNode && d.handshakeStatus === 'pending').length;
     const badge = $('#remoteCount');
     if (badge) {
       const total = pendingCount || count;
@@ -1238,7 +1273,17 @@
       if (action === 'approve-handshake') {
         try {
           await post('/api/hub/devices/approve', { deviceId: device.id });
-          notify('已批准「' + device.name + '」接入本机，现在可建立 SSH / 同步 / Agent 操作', 'ok', 4200);
+          const targetName = device.hostAdminName || '目标主机';
+          notify('已批准「' + device.name + '」接入「' + targetName + '」', 'ok', 4200);
+          await loadDevices();
+          if (window.SmacHub) window.SmacHub.refreshDashboard();
+        } catch (err) { notify(err.message, 'error'); }
+        return;
+      }
+      if (action === 'approve-handshake-local') {
+        try {
+          await post('/api/hub/devices/approve', { deviceId: device.id, targetAdminNodeId: RS.localAdminNodeId });
+          notify('已批准并将「' + device.name + '」改批接入本机', 'ok', 4200);
           await loadDevices();
           if (window.SmacHub) window.SmacHub.refreshDashboard();
         } catch (err) { notify(err.message, 'error'); }
@@ -1260,6 +1305,26 @@
           await post('/api/hub/devices/switch-host', { deviceId: device.id });
           notify('已向「' + device.name + '」下发改连到本机指令，客户端在线时会自动切换直连', 'ok', 4500);
           await loadDevices();
+        } catch (err) { notify(err.message, 'error'); }
+        return;
+      }
+      if (action === 'switch-host-selected') {
+        const sel = card.querySelector('.cross-host-select');
+        const targetId = sel ? String(sel.value || '').trim() : '';
+        if (!targetId) { notify('请先选择目标管理员主机', 'warn'); return; }
+        const targetNode = (RS.adminNodes || []).find(n => n.id === targetId);
+        const targetLabel = targetNode ? (targetNode.nodeName || targetNode.hostname || targetId) : targetId;
+        const ok = await ask(
+          '跨主机访问授权',
+          '将授权客机 <b>' + esc(device.name) + '</b> 接入管理员主机「<b>' + esc(targetLabel) + '</b>」并下发切换指令，确认执行？',
+          '确认授权'
+        );
+        if (!ok) return;
+        try {
+          await post('/api/hub/devices/switch-host', { deviceId: device.id, targetAdminNodeId: targetId });
+          notify('已授权「' + device.name + '」接入「' + targetLabel + '」（客户端在线后自动生效）', 'ok', 4500);
+          await loadDevices();
+          if (window.SmacHub) window.SmacHub.refreshDashboard();
         } catch (err) { notify(err.message, 'error'); }
         return;
       }
@@ -1332,6 +1397,20 @@
           await post('/api/agent/trust', { deviceId: device.id, trustMode: next });
           notify('已' + (next ? '开启' : '关闭') + '「' + device.name + '」的 Agent 信任模式', next ? 'ok' : 'info', 3200);
           await loadDevices();
+        } catch (err) {
+          input.checked = !next;
+          notify(err.message, 'error');
+        }
+        return;
+      }
+      if (input.dataset.action === 'toggle-device-auto-approve') {
+        try {
+          await post('/api/hub/devices/auto-approve', { deviceId: device.id, autoApprove: next, approveNow: true });
+          notify('已' + (next ? '开启' : '关闭') + '「' + device.name + '」的免授权连接', next ? 'ok' : 'info', 3500);
+          await loadDevices();
+          if (window.SmacHub && typeof window.SmacHub.refreshDashboard === 'function') {
+            window.SmacHub.refreshDashboard();
+          }
         } catch (err) {
           input.checked = !next;
           notify(err.message, 'error');

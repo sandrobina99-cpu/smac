@@ -1323,7 +1323,10 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && route === '/api/hub/devices/approve') {
     const body = await readBody(req);
     try {
-      const r = await apiHubBridge.approveHandshake(String(body.deviceId || '').trim());
+      const r = await apiHubBridge.approveHandshake(
+        String(body.deviceId || '').trim(),
+        String(body.targetAdminNodeId || '').trim()
+      );
       stateCache.clear();
       sendJson(res, 200, r);
     } catch (error) {
@@ -1347,7 +1350,27 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && route === '/api/hub/devices/switch-host') {
     const body = await readBody(req);
     try {
-      const r = await apiHubBridge.switchClientHost(String(body.deviceId || '').trim());
+      const r = await apiHubBridge.switchClientHost(
+        String(body.deviceId || '').trim(),
+        String(body.targetAdminNodeId || '').trim()
+      );
+      stateCache.clear();
+      sendJson(res, 200, r);
+    } catch (error) {
+      sendJson(res, error.statusCode || 400, { ok: false, error: String(error && error.message ? error.message : error) });
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && route === '/api/hub/devices/auto-approve') {
+    const body = await readBody(req);
+    try {
+      const r = await apiHubBridge.setDeviceAutoApprove(String(body.deviceId || '').trim(), {
+        autoApprove: body.autoApprove !== undefined ? Boolean(body.autoApprove) : Boolean(body.autoApproveHandshake),
+        allowedAdminNodeIds: Array.isArray(body.allowedAdminNodeIds) ? body.allowedAdminNodeIds : undefined,
+        approveNow: body.approveNow !== false,
+        targetAdminNodeId: String(body.targetAdminNodeId || '').trim()
+      });
       stateCache.clear();
       sendJson(res, 200, r);
     } catch (error) {

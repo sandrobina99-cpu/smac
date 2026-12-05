@@ -308,6 +308,7 @@
         '</div>' +
         '<div class="hub-user-actions">' +
           '<button class="btn ghost tiny" type="button" data-hub-act="edit-user">编辑账号/限额</button>' +
+          '<button class="btn ghost tiny" type="button" data-hub-act="toggle-auto-approve">' + (u.autoApproveHandshake ? '关闭免审直连' : '开启免审直连') + '</button>' +
           '<button class="btn ghost tiny" type="button" data-hub-act="edit-acl">模型权限</button>' +
           '<button class="btn ghost tiny" type="button" data-hub-act="reset-pw">重置密码</button>' +
           '<button class="btn ghost tiny" type="button" data-hub-act="reset-quota">清空本周用量</button>' +
@@ -742,6 +743,14 @@
           } catch (err) { notify(err.message, 'error'); }
         } else if (act === 'edit-user') {
           openUserModal(user);
+        } else if (act === 'toggle-auto-approve') {
+          const next = !user.autoApproveHandshake;
+          try {
+            await reqJson('POST', '/api/hub/admin/users/' + user.id + '/auto-approve', { autoApprove: next });
+            notify('已' + (next ? '开启' : '关闭') + '账号 @' + user.username + ' 下客机免授权连接', next ? 'ok' : 'info', 3200);
+            await refreshDashboard();
+            if (window.SmacRemote) window.SmacRemote.loadDevices();
+          } catch (err) { notify(err.message, 'error'); }
         } else if (act === 'edit-acl') {
           openAclModal(user);
         } else if (act === 'reset-pw') {

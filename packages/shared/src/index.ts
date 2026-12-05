@@ -101,6 +101,9 @@ export interface GuestDeviceBinding {
   sandboxReady?: boolean;
   allowHostSubscriptions?: boolean;
   trustMode?: boolean;
+  autoApproveHandshake?: boolean;
+  autoApproveHostIds?: string[];
+  accountAutoApproveHandshake?: boolean;
   env?: Record<string, unknown> | null;
   lastSeenAt: number;
   createdAt: number;
