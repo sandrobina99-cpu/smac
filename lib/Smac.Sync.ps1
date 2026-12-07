@@ -402,12 +402,50 @@ function Exit-SyncLock {
 
 # 每轮同步前做一次轻量握手：先探局域网地址，再探 Tailscale 地址。
 # 返回可达的地址；都不可达返回 $null（此时调用方应整轮静默跳过，不刷错误日志）。
-function Test-MacPresence($Config) {
-    if (-not [string]::IsNullOrWhiteSpace([string]$Config.lanHost)) {
-        if (Test-SshHost $Config ([string]$Config.lanHost) 3) { return [string]$Config.lanHost }
+function Get-MacCandidateHosts($Config) {
+    $list = New-Object System.Collections.Generic.List[string]
+    $add = {
+        param([string]$v)
+        if ([string]::IsNullOrWhiteSpace($v)) { return }
+        $t = $v.Trim()
+        if ($t -and -not $list.Contains($t)) { $list.Add($t) }
     }
-    if (-not [string]::IsNullOrWhiteSpace([string]$Config.host)) {
-        if (Test-SshHost $Config ([string]$Config.host) 3) { return [string]$Config.host }
+    # 优先读取 devices.json 中 Mac 管理员节点最新上报的局域网 / ZeroTier / Tailscale 地址
+    try {
+        $macDev = @(Get-SmacDeviceList | Where-Object {
+            $_ -and ($_.isAdminNode -eq $true) -and ([string]$_.os -match '(?i)mac|darwin')
+        } | Select-Object -First 1)
+        if ($macDev -and $macDev[0]) {
+            & $add ([string]$macDev[0].host)
+            & $add ([string]$macDev[0].zerotierIp)
+            & $add ([string]$macDev[0].fallbackHost)
+        }
+    }
+    catch { }
+    & $add ([string]$Config.lanHost)
+    & $add ([string]$Config.host)
+    return @($list.ToArray())
+}
+
+function Test-MacPresence($Config) {
+    $candidates = @(Get-MacCandidateHosts $Config)
+    $peerKey = Join-Path $env:USERPROFILE '.ssh\smac_peer_ed25519'
+    $keysToTry = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace([string]$Config.key)) { $keysToTry.Add([string]$Config.key) }
+    if ((Test-Path -LiteralPath $peerKey) -and -not $keysToTry.Contains($peerKey)) { $keysToTry.Add($peerKey) }
+
+    foreach ($h in $candidates) {
+        $timeout = 5
+        if ($h -match '^192\.168\.|^10\.0\.|^172\.(1[6-9]|2\d|3[01])\.') { $timeout = 3 }
+        foreach ($k in $keysToTry) {
+            $probeCfg = $Config.PSObject.Copy()
+            $probeCfg.key = $k
+            if (Test-SshHost $probeCfg $h $timeout) {
+                $Config.key = $k
+                $script:ActiveHost = $h
+                return $h
+            }
+        }
     }
     return $null
 }
@@ -418,7 +456,12 @@ function Invoke-PairSync($Config, $Pair, $Context = $null) {
     $started = Get-Date
     if (-not $Context) {
         $Context = New-RemoteContext $Config ([string]$Pair.deviceId)
-        if ($Context.Kind -ne 'mac') {
+        if ($Context.Kind -eq 'mac') {
+            $presence = Test-ContextPresence $Context 8000
+            if (-not $presence.Online) { throw ("设备 Mac 不可达: {0}" -f $presence.Error) }
+            $script:ActiveHost = [string]$presence.Host
+        }
+        else {
             $presence = Test-ContextPresence $Context 20000
             if (-not $presence.Online) { throw ("设备 {0} 不可达: {1}" -f $Context.Name, $presence.Error) }
         }

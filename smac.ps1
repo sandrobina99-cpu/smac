@@ -251,15 +251,24 @@ function Test-SshHost($Config, [string]$HostName, [int]$TimeoutSeconds = 3) {
 }
 
 function Resolve-ActiveHost($Config, [switch]$Quiet) {
+    $detected = $null
+    if (Get-Command Test-MacPresence -ErrorAction SilentlyContinue) {
+        $detected = Test-MacPresence $Config
+    }
+    if ($detected) {
+        if (-not $Quiet) { Write-Note ("已连通 Mac: {0}" -f $detected) }
+        $script:ActiveHost = $detected
+        return $detected
+    }
     if (-not [string]::IsNullOrWhiteSpace($Config.lanHost)) {
         if (Test-SshHost $Config $Config.lanHost 3) {
             if (-not $Quiet) { Write-Note ("局域网直连: {0}" -f $Config.lanHost) }
             $script:ActiveHost = $Config.lanHost
             return $Config.lanHost
         }
-        if (-not $Quiet) { Write-Warn2 ("局域网地址不可达: {0}，改用 Tailscale" -f $Config.lanHost) }
+        if (-not $Quiet) { Write-Warn2 ("局域网地址不可达: {0}，改用备用通道" -f $Config.lanHost) }
     }
-    if (-not $Quiet) { Write-Note ("使用 Tailscale 地址: {0}（如速度很慢，可运行 doctor 重新探测局域网）" -f $Config.host) }
+    if (-not $Quiet) { Write-Note ("使用备用地址: {0}（如速度很慢，可运行 doctor 重新探测局域网）" -f $Config.host) }
     $script:ActiveHost = $Config.host
     return $Config.host
 }

@@ -581,11 +581,22 @@ function syncAdminPeers(localAdminNodeId, peers, keyPath) {
 
     const matchIdx = devices.findIndex(d => devicesMatchSameMachine(d, incoming));
     if (matchIdx >= 0) {
-      // Promote/merge in-place so existing friendly name (e.g. Mac / win-hermes), ID, guestEnv & syncPairs stay intact!
+      // Promote/merge in-place so existing friendly name (e.g. Mac / win-hermes), ID, guestEnv & syncPairs stay intact,
+      // while ALWAYS refreshing live network endpoints (LAN / Tailscale / ZeroTier) from the peer's latest heartbeat!
       const merged = mergeDeviceRecords(devices[matchIdx], incoming, resolvedKey);
+      if (incoming.host) merged.host = incoming.host;
+      if (incoming.fallbackHost) merged.fallbackHost = incoming.fallbackHost;
+      else if (incoming.host && merged.fallbackHost === incoming.host) merged.fallbackHost = '';
+      if (incoming.zerotierIp) merged.zerotierIp = incoming.zerotierIp;
+      if (incoming.zerotierNodeId) merged.zerotierNodeId = incoming.zerotierNodeId;
+      if (incoming.zerotierNetworkId) merged.zerotierNetworkId = incoming.zerotierNetworkId;
+      if (incoming.user) merged.user = incoming.user;
+      if (incoming.port) merged.port = incoming.port;
+      if (resolvedKey && merged.auth === 'key') merged.keyPath = resolvedKey;
       merged.isAdminNode = true;
       merged.adminNodeId = peer.id;
       merged.guestDisconnected = peer.online === false;
+      merged.updatedAt = nowIso();
       devices[matchIdx] = merged;
     } else {
       devices.unshift(incoming);

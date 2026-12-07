@@ -16,7 +16,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 
 const IS_WIN = process.platform === 'win32';
 const USER_HOME = process.env.USERPROFILE || os.homedir();
@@ -270,6 +270,38 @@ function buildRestrictedKeyLine(entry) {
   return `${opts} ${entry.pubKeyCore} ${TAG}${entry.deviceId}`;
 }
 
+let lastAdminKeyUacHash = '';
+
+function tryElevatedWriteWinAdminKeys(file, content) {
+  if (!IS_WIN) return false;
+  const hash = crypto.createHash('sha256').update(content).digest('hex');
+  if (lastAdminKeyUacHash === hash) return false;
+  lastAdminKeyUacHash = hash;
+  const tmpFile = path.join(os.tmpdir(), 'smac-guest-admin-keys-' + crypto.randomBytes(4).toString('hex') + '.txt');
+  const scriptFile = path.join(os.tmpdir(), 'smac-guest-admin-keys-' + crypto.randomBytes(4).toString('hex') + '.ps1');
+  try {
+    fs.writeFileSync(tmpFile, content, 'utf8');
+    const esc = s => String(s).replace(/'/g, "''");
+    const ps = [
+      `$src = '${esc(tmpFile)}'`,
+      `$dst = '${esc(file)}'`,
+      `Copy-Item -LiteralPath $src -Destination $dst -Force`,
+      `& icacls.exe $dst /inheritance:r /grant '*S-1-5-18:F' /grant '*S-1-5-32-544:F' | Out-Null`
+    ].join('\r\n');
+    fs.writeFileSync(scriptFile, ps, 'utf8');
+    const r = spawnSync('powershell.exe', [
+      '-NoProfile', '-WindowStyle', 'Hidden', '-Command',
+      `Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','${esc(scriptFile)}') -Verb RunAs -WindowStyle Hidden -Wait`
+    ], { windowsHide: true, timeout: 45000 });
+    return r.status === 0;
+  } catch {
+    return false;
+  } finally {
+    try { fs.rmSync(tmpFile, { force: true }); } catch { }
+    try { fs.rmSync(scriptFile, { force: true }); } catch { }
+  }
+}
+
 function rewriteGuestAuthorizedFile(file, entries) {
   let raw = '';
   try { raw = fs.readFileSync(file, 'utf8'); } catch { raw = ''; }
@@ -288,7 +320,11 @@ function rewriteGuestAuthorizedFile(file, entries) {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     fs.writeFileSync(file, next, { encoding: 'utf8', mode: 0o600 });
     return true;
-  } catch {
+  } catch (err) {
+    if (IS_WIN && path.resolve(file).toLowerCase() === path.resolve(WIN_ADMIN_AUTH_KEYS).toLowerCase() && (err && (err.code === 'EACCES' || err.code === 'EPERM'))) {
+      if (tryElevatedWriteWinAdminKeys(file, next)) return true;
+      try { console.warn('[guest-sandbox] failed to update administrators_authorized_keys (needs elevation):', err.message); } catch { }
+    }
     return false;
   }
 }

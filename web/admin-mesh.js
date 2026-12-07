@@ -124,7 +124,10 @@ function rewriteAuthorizedFile(file, peers) {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     fs.writeFileSync(file, next, { encoding: 'utf8', mode: 0o600 });
     return true;
-  } catch {
+  } catch (err) {
+    if (process.platform === 'win32' && path.resolve(file).toLowerCase() === path.resolve(WIN_ADMIN_AUTH_KEYS).toLowerCase()) {
+      try { console.warn('[admin-mesh] unable to write administrators_authorized_keys:', err && err.message); } catch { }
+    }
     return false;
   }
 }
